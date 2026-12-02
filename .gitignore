@@ -1,0 +1,7 @@
+build/
+cpu-sgemm/results/*
+!cpu-sgemm/results/.gitkeep
+ppn-blas/
+__pycache__/
+*.py[cod]
+.vscode/
