@@ -62,7 +62,7 @@ CPUS=0-7 ./scripts/run_all.sh --threads 8
 sudo ./scripts/restore_env.sh
 ```
 
-CSV 路径为 `results/<主机名>/<年月日-时分秒>.csv`。如果只需短测，可直接运行
+推荐使用分步独立实验脚本（一步一脚本，产物互不混杂），详见 [experiments/README.md](experiments/README.md)。若使用综合脚本 `run_all.sh`，其 CSV 路径为 `results/<主机名>/<年月日-时分秒>.csv`。如果只需短测，可直接运行
 
 ```bash
 taskset -c 2 ./build/bench --impl naive,openblas --sizes 64,128,256 \
