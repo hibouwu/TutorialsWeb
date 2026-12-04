@@ -98,22 +98,6 @@ sgemm_asm_12x32:
 
 .Ldepth:
     movl %edi, %eax
-    vmovups 64(%rax), %zmm\hi
-    addq %r8, %rax
-.endm
-
-/* Store 12x32 output tile back to row-major C (unaligned to handle arbitrary N). */
-.macro store lo, hi, row
-    vmovups %zmm\lo, (%rcx)
-    vmovups %zmm\hi, 64(%rcx)
-    addq %r8, %rcx
-.endm
-
-/* Broadcast one scalar A[row, p] and perform two 16-wide FMAs against B[p, 0..31]. */
-.macro update lo, hi, row
-    vbroadcastss (4*\row)(%rsi), %zmm26
-    vfmadd231ps %zmm24, %zmm26, %zmm\lo
-    vfmadd231ps %zmm25, %zmm26, %zmm\hi
     andl $3, %edi               /* edi = depth % 4 (remainder steps) */
     shrl $2, %eax               /* eax = depth / 4 (4x unrolled groups) */
     jz .Ltail

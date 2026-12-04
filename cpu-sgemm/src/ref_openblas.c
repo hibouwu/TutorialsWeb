@@ -69,6 +69,14 @@ int sgemm_openblas_parallel_mode(void) {
 #endif
 }
 
+const char *sgemm_openblas_config(void) {
+#ifdef USE_OPENBLAS
+    return openblas_get_config();
+#else
+    return "-";
+#endif
+}
+
 int sgemm_omp_team_size(void) {
     int actual = 1;
 #ifdef USE_OPENMP

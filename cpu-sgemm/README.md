@@ -52,29 +52,68 @@ max|C - C_ref| ≤ 1e-5 × N × max|A| × max|B|
 
 ## 测量与复现
 
-三个脚本使用相同的 CPU 列表，优先读取 `CPUS`（如 `0-7`、`0-3,8-11`、`0-15`），未设时读取 `CORE`，默认逻辑核 2。`run_all.sh` 会逐核检查 governor，用 taskset 将校验和测量绑定到该列表，并把请求的线程数传给两者。
+测量规则以 [docs/METHODOLOGY.md](docs/METHODOLOGY.md) 为准（下文“§x.y”指其章节）。正式实验按 §4.1 锁定非睿频基准档。`setup_env.sh` 的 `FREQ` 默认 4000MHz，正式测量须显式传 `FREQ=2401MHz`。
 
-环境脚本需要 root 权限。setup 在修改前将涉及的 cpufreq policy 的 governor、最低和最高频率，以及可读的 policy 和全局 Boost 原值写入 `/run/cpu-sgemm-env.snapshot`。全局 Boost 从开切到关时可能影响其他 CPU，因此快照覆盖所有 policy；频率和 governor 设置仍只针对所选核。有待恢复的快照时，重复 setup 会退出。随后脚本关闭 Boost，设置 performance 和目标频率，并清理页缓存。`FREQ` 可覆盖默认 4000MHz。restore 按快照记录恢复并回读，成功后删除快照。无快照时才按所选核回退至 powersave、800–5500 MHz 和启用 Boost。
+环境脚本需要 root 权限，CPU 列表优先读取 `CPUS`（如 `0-7`、`0-3,8-11`、`0-15`），未设时读取 `CORE`，默认逻辑核 2。setup 在修改前把涉及的 cpufreq policy 的 governor、最低/最高频率，以及 policy 和全局 Boost 的原值写入 `/run/cpu-sgemm-env.snapshot`。全局 Boost 从开切到关时可能影响其他 CPU，因此快照覆盖所有 policy；频率和 governor 设置仍只针对所选核。已有待恢复的快照时，重复 setup 会退出。随后脚本关闭 Boost，设置 performance 和目标频率，并清理页缓存。restore 按快照恢复并回读，成功后删除快照；没有快照时，按所选核回退到 powersave、800–5500 MHz 并启用 Boost。
 
 ```bash
-sudo env CPUS=0-7 ./scripts/setup_env.sh
+sudo env CPUS=0-7 FREQ=2401MHz ./scripts/setup_env.sh
 CPUS=0-7 ./scripts/run_all.sh --threads 8
 sudo ./scripts/restore_env.sh
 ```
 
-推荐使用分步独立实验脚本（一步一脚本，产物互不混杂），详见 [experiments/README.md](experiments/README.md)。若使用综合脚本 `run_all.sh`，其 CSV 路径为 `results/<主机名>/<年月日-时分秒>.csv`。如果只需短测，可直接运行
+正式对比使用 [experiments/](experiments/README.md) 下的分步脚本（一步一脚本，产物互不混杂）。`run_all.sh` 只做 Tier 1 总览：
+- 逐核检查 governor；
+- 构建后用 `verify` 校验；
+- 在一个进程里测量全部实现，输出 `results/<主机名>/<时间戳>{.csv,-raw.csv,-meta.json}`。
+
+短测可以直接运行：
 
 ```bash
-taskset -c 2 ./build/bench --impl naive,openblas --sizes 64,128,256 \
-    --warmup 2 --reps 10 --csv build/smoke.csv
+taskset -c 2 ./build/bench --impl naive,openblas --sizes 64,128,256 --reps 10 \
+    --raw build/smoke-raw.csv --csv build/smoke.csv --meta build/smoke-meta.json
 ```
 
-- 默认测试 N = 64、128、256、512、1024、2048。每个实现、每个规模都使用 64 字节对齐的矩阵，预热 5 次，再固定重复 20 次。
-- 用 CLOCK_MONOTONIC 单独计时每次调用。分配、随机填充和预热均在计时区间外。每次调用后在计时区间外对 C 求和并累加到 volatile 变量。各次重复复用矩阵，保留连续运行产生的缓存状态。
-- 耗时升序排列后，首尾各去掉 `floor(实际次数 / 10)` 个样本。少于 10 次时保留全部样本。对保留样本计算均值、总体标准差和中位数。
-- 吞吐率 `GFLOPS = 2 × N³ / (均值秒 × 10⁹)`，每次乘加按两次浮点运算计。
-- 大规模 naive 可运行 `./scripts/run_all.sh --max-seconds 30`。每个实现和规模独立累计正式调用耗时，达到预算后跳过剩余重复。已开始的一次会跑完，预热仍全数执行。终端和 CSV 中的 `reps` 是裁剪前的实际计时次数，`kept_reps` 是参与统计的次数。
-- CSV 以追加模式写入，含该实现的实际线程数 `threads`（单核版本恒为 1）、工作线程或进程的有效 CPU 列表 `affinity`、编译期参数 `params`、UTC 时间戳、主机名和 CPU 型号。向不同表头的旧文件追加时会报错，请为新数据指定新的 CSV 路径。跨运行比较时应同时记录编译器和 OpenBLAS 版本、绑核编号、频率及 Boost 状态。
+### bench 的测量方式
+
+- **绑核是硬性要求。** 放置不是 `pinned_1to1`（每个线程只允许 1 个逻辑 CPU，且各线程分属不同物理核）时，bench 拒绝运行。
+  - 单线程：用 `taskset -c 2` 绑定。
+  - 多线程：设置 `OMP_DYNAMIC=false OMP_PLACES=cores OMP_PROC_BIND=close`，并用不含 SMT 兄弟核的 `taskset`，如 `0-7`。
+  - 下列环境变量会让库静默缩减线程数，出现时直接报错退出：`OMP_NUM_THREADS`、`OPENBLAS_NUM_THREADS`、`GOTO_NUM_THREADS` 与 `--threads` 不一致；`OMP_DYNAMIC` 不是 `false`；`OMP_ADAPTIVE>0`。
+  - 只有用到线程池的候选才会建池。
+- **调度设计**（`--design`，§5.1）：
+  - `rounds`（默认，Tier 1）：每个规模内正序、逆序交替，默认 4 轮；
+  - `abba`：2 个候选，ABBA/BAAB 块，默认 8 块；
+  - `williams`：3 个候选，6 排列周期，默认 2 个周期。
+  - 外层循环是规模 N。同一 N 的所有候选共用一组矩阵，`C` 只在该 N 全部测完后读一次。`--impl` 的顺序会被遵守，`name:label` 可以给同一实现挂两个标签做 A/A。
+- **每个槽**：先预热 `--warmup` 批（默认 5），再计时 `--reps` 批（默认 20）。每批连续调用 K 次，用 `CLOCK_MONOTONIC` 计时。
+  - K 的选择（`--batch`，§4.4）：
+    - 默认自动选择，目标批长 2 ms（`--min-batch-ms`）；
+    - `rounds` 下每个候选各自选 K，`abba`/`williams` 下所有候选共用最快候选的 K；
+    - 正式 Tier 2 会话用 `--batch N:K,...` 冻结 K。
+  - `--max-seconds` 是每个槽的预算（含预热），默认不限。正式 Tier 2 实验不要设置它，否则被截断的块无法进入配对推断。
+- **硬件计数器**（`--pmu auto|on|off`）：用可继承的 `cycles:u`、`ref-cycles:u` 和 `task-clock` 分解 $W/T_\text{wall} = (W/C_u)(C_u/T_\text{proc})(T_\text{proc}/T_\text{wall})$（§3.2）。
+  - 需要 `perf_event_paranoid ≤ 2`。
+  - 打不开计数器时，`auto` 退回进程 CPU 时钟并告警，`on` 直接报错。
+- **Gate 1 探针**（§6.1）：`--pmu-coverage` 和 `--empty-window`，两者分开运行。
+- **退出码**：0 正常；1 出错；2 表示请求的 Gate 1 探针在采集完成后没有任何有效批。
+- **输出**（§6.2），所有统计量都不截尾：
+  - `--raw`：每批一行，追加写入；
+  - `--csv`：每个 `(候选, N)` 一行，追加写入。列含 `min_s`、`median_s`、`call_p95/p99_s`（仅 K=1）、`batch_mean_p95/p99_s`、以中位耗时计的 `gflops`、`flop_per_cycle`、`cycles_per_cpu_s`、`occupancy`、`freq_ratio`、`cpu_time_source`；
+  - `--meta`：JSON 环境快照，含编译器、内核、微码、cpufreq、cgroup、环境变量、开始与结束时的放置探针、每个 `(N, label)` 的 K。
+  - 向表头不同的旧 CSV 追加会报错；三个输出路径（含链接）必须互不相同。
+- **Tier 2 统计**（§5.3）：`scripts/tier2_ci.py` 读取 raw 和每个进程的 meta。**推断单位是独立进程**，不是块。
+  - 计算顺序：槽内中位数 → 块内配对对数差 → 进程内对块求均值 → 跨进程的 t 区间。
+  - 剔除规则：结构不完整的块（不是完整的 ABBA/BAAB 或 Williams 周期、批数不足、块内 K 不一致）会被剔除并写明原因。
+  - 配置不同的进程分开报告，不会合并；所以同一比较的所有进程须用同一 K 表（exp06 在 `BATCH=auto` 时由第一个进程标定后冻结）。
+  - 输出：几何加速比、增益 g 的 95%/99% 置信区间和判定结论、各进程的效应、要达到指定功效所需的进程数（非中心 t），以及配对频率比检查（超过 0.25% 时向 stderr 告警）。
+  - 多个比较须同时成立时加 `--comparisons M`（Bonferroni）。
+  - 退出码：0 正常；1 输入错误；2 表示有规模不足 2 个含完整块的进程。
+
+```bash
+python3 scripts/tier2_ci.py raw.csv --meta meta-*.json --base avx2_unroll --new avx2_prefetch \
+    --threshold 0.01 --confidence 0.95 --csv ci.csv
+```
 
 ## 画图
 
@@ -95,4 +134,4 @@ python3 scripts/plot.py build/smoke.csv -o build/gflops.svg
    X("xxx", xxx_sgemm) \
    ```
 
-3. 运行 `cmake --build build -j`。CMake 自动收集 `src/v[0-9]*.c`，注册表同时生成函数声明和条目。用 `./build/verify --impl xxx` 校验，通过后即可用 `./build/bench --impl xxx` 测量。
+3. 运行 `cmake --build build -j`。CMake 自动收集 `src/v[0-9]*.c`，注册表同时生成函数声明和条目。用 `taskset -c 2 ./build/verify --impl xxx` 校验，通过后即可用 `taskset -c 2 ./build/bench --impl xxx` 测量（bench 默认拒绝未绑核的放置，见上文）。

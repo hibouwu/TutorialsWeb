@@ -8,12 +8,12 @@
 
 ```bash
 # 单核实验前（exp00 ~ exp09）
-sudo CORE=2 ./scripts/setup_env.sh
+sudo env CORE=2 FREQ=2401MHz ./scripts/setup_env.sh
 ./experiments/exp00_naive_baseline.sh
 sudo ./scripts/restore_env.sh
 
 # 多核实验前（exp10 ~ exp13）
-sudo CPUS=0-15 ./scripts/setup_env.sh
+sudo env CPUS=0-15 FREQ=2401MHz ./scripts/setup_env.sh
 ./experiments/exp10_omp_ic.sh
 sudo ./scripts/restore_env.sh
 ```
@@ -30,7 +30,7 @@ sudo ./scripts/restore_env.sh
 | `exp03_avx2_register_tile.sh` | `blocked` vs `avx2_8x8`（寄存器驻留与 FMA） | `SIZES=...` |
 | `exp04_gotoblas_packing.sh` | `avx2_8x8` vs `avx2_gotoblas_pack`（消组冲突/TLB） | `RUN_PERF=1` |
 | `exp05_k_unroll.sh` | `avx2_gotoblas_pack` vs `avx2_unroll`（4x 展开） | `SIZES=...` |
-| `exp06_software_prefetch.sh` | `avx2_unroll` vs `avx2_prefetch`（多轮交错 + 单流消融） | `ROUNDS=3` |
+| `exp06_software_prefetch.sh` | `avx2_unroll` vs `avx2_prefetch`（Tier 2 ABBA 配对 + `tier2_ci.py` 置信区间；单流消融只作轮廓） | `SESSIONS=12`（独立进程数，即推断单位）`BLOCKS=2`（每进程块数）`BATCH=N:K,...`（正式会话冻结；`auto` 时由第 1 个进程标定后冻结给其余进程）`CONFIDENCE=0.99` `DIAG=1`（K=1 分布诊断流） |
 | `exp07_avx2_params_tuned.sh` | `avx2_prefetch` vs `avx2_params_tuned` vs `openblas` | `RUN_SEARCH=1` 搜参 |
 | `exp08_avx512_params_tuned.sh` | `avx2_params_tuned` vs `avx512_params_tuned` vs `openblas` | `RUN_SEARCH=1`（含同形状 `6x16` 对照） |
 | `exp09_avx512_asm.sh` | `avx512_params_tuned` vs `avx512_asm` vs `openblas` | `ROUNDS=4` 正反序交错配对 |

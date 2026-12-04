@@ -53,4 +53,7 @@ const char *sgemm_impl_params(const char *name);
 /* Query OpenBLAS parallel backend: -1 absent, 0 sequential, 1 pthread, 2 OpenMP. */
 int sgemm_openblas_parallel_mode(void);
 
+/* Return OpenBLAS's build configuration string, or "-" when OpenBLAS is not linked. */
+const char *sgemm_openblas_config(void);
+
 #endif
