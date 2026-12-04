@@ -23,6 +23,10 @@ design, warmup, reps); different configurations are reported separately, never m
 --comparisons M (Bonferroni) widens every interval to level 1 - (1 - confidence) / M,
 so that M pre-declared comparisons hold jointly at the stated confidence (§5.3).
 
+--plan-only is the blind sample-size step of §5.3: it prints only s_R and the process
+count needed (no mean, interval, verdict or per-process gain) and ends with the line
+`processes_needed_max=<n|none>` (the largest over all groups; none: beyond 4096).
+
 Exit status: 0 every group produced an interval; 1 input error; 2 some group or
 planned size has fewer than two processes with complete blocks.
 """
@@ -262,6 +266,8 @@ def main():
     ap.add_argument("--pilot", action="store_true",
                     help="allow runs without meta (planned reps = largest slot); not for formal results")
     ap.add_argument("--csv", help="write one result row per configuration group to this file")
+    ap.add_argument("--plan-only", action="store_true",
+                    help="blind planning: print s_R and processes needed, not the effect (§5.3)")
     a = ap.parse_args()
     if a.base == a.new:
         ap.error("--base and --new must be different labels (A/A uses two labels of one impl)")
@@ -271,6 +277,8 @@ def main():
         ap.error("--comparisons must be in 1..20")
     if a.plan_gain is not None and a.plan_gain <= a.threshold:
         ap.error("--plan-gain must exceed --threshold")
+    if a.plan_only and a.csv:
+        ap.error("--plan-only prints no result rows; drop --csv")
     if a.csv and os.path.exists(a.csv):
         for p in a.raw + a.meta:
             if os.path.samefile(a.csv, p):
@@ -346,6 +354,9 @@ def main():
     status = 0
     rows_out = []
     with_interval = set()
+    plan_needs = []
+    if a.plan_only:
+        print("plan-only: effect, interval and verdict are not shown (§5.3 blind planning)")
     print(f"base={a.base}  new={a.new}  threshold={a.threshold:.3%}  confidence={a.confidence:.0%}  "
           f"unit=process  (gain g > 0: new is faster)")
     if a.comparisons > 1:
@@ -360,7 +371,7 @@ def main():
             print(f"  dropped {item}")
         per_run = "; ".join(f"{rid}:{math.expm1(v):+.4%}({len(g['runs'][rid])}b)"
                             for rid, v in sorted(run_means.items()))
-        if per_run:
+        if per_run and not a.plan_only:
             print("  per-process gain: " + "; ".join(
                 f"{rid[-6:]}:{math.expm1(v):+.3%}({len(g['runs'][rid])}b)"
                 for rid, v in sorted(run_means.items())))
@@ -382,10 +393,13 @@ def main():
         lo_d, hi_d = mean - tq * s / math.sqrt(r), mean + tq * s / math.sqrt(r)
         gain, lo, hi = math.expm1(mean), math.expm1(lo_d), math.expm1(hi_d)
         code, why = verdict(lo, hi, a.threshold)
-        print(f"  speedup S={math.exp(mean):.5f} [{math.exp(lo_d):.5f}, {math.exp(hi_d):.5f}]  "
-              f"gain g={gain:+.3%}  {level} CI [{lo:+.3%}, {hi:+.3%}]  "
-              f"s_process={s:.4f} df={r - 1}")
-        print(f"  verdict: {code} ({why})")
+        if a.plan_only:
+            print(f"  s_process={s:.4f} df={r - 1}")
+        else:
+            print(f"  speedup S={math.exp(mean):.5f} [{math.exp(lo_d):.5f}, {math.exp(hi_d):.5f}]  "
+                  f"gain g={gain:+.3%}  {level} CI [{lo:+.3%}, {hi:+.3%}]  "
+                  f"s_process={s:.4f} df={r - 1}")
+            print(f"  verdict: {code} ({why})")
         # Descriptive only: within-process block spread, not part of the inference.
         dfw = g["blocks"] - r
         if dfw > 0:
@@ -403,6 +417,7 @@ def main():
                                    a.power) if s > 0 else 2)
             print(f"  processes needed for 'superior' with {a.power:.0%} power if true g = "
                   f"{a.plan_gain:.2%}: {need_sup}")
+        plan_needs.append(need_sup if a.plan_gain is not None else need)
         fr = g["fr"]
         over = sum(abs(x) >= a.freq_tol for x in fr)
         if fr:
@@ -427,6 +442,9 @@ def main():
               "with complete blocks", file=sys.stderr)
         status = 2
 
+    if a.plan_only:
+        worst = "none" if None in plan_needs else max(plan_needs, default=0)
+        print(f"processes_needed_max={worst}")
     if a.csv:
         fields = ["base", "new", "N", "threads", "config", "processes", "blocks", "dropped",
                   "speedup", "gain", "gain_lo", "gain_hi", "s_process", "confidence", "comparisons",

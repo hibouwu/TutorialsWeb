@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Experiment 06: Software prefetch (v5 avx2_unroll vs v6 avx2_prefetch).
-# Main comparison: Tier 2 paired ABBA/BAAB blocks (docs/METHODOLOGY.md §5.1) in SESSIONS
-# independent processes. scripts/tier2_ci.py averages the blocks of each process and
-# builds the confidence interval over processes, the unit of inference (§5.3); more
-# processes, not more blocks per process, narrow it. DIAG=1 adds a pure-wall K=1 stream
+# Main comparison: Tier 2 paired ABBA/BAAB blocks (docs/METHODOLOGY.md §5.1) in
+# independent processes, the unit of inference (§5.3). Two stages: SESSIONS starting
+# processes, then a blind plan (tier2_ci.py --plan-only: s_R and processes needed, no
+# effect shown) sets the total once, and the missing processes are run with the same
+# sizes and K table. The final tier2_ci.py run gives the interval and verdict. DIAG=1 adds a pure-wall K=1 stream
 # for the distribution diagnosis of §5.2 (one process: it cannot show between-process
 # modes; those show up in tier2_ci.py's per-process gains).
 # Ablation: single-stream toggles of the individual prefetch streams (off, A-only,
@@ -14,13 +15,19 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 CORE=${CORE:-2}
 SIZES=${SIZES:-256,512,1024,2048}
-SESSIONS=${SESSIONS:-12}  # independent processes = inference units; Gate 2 fixes the formal count
+CONFIDENCE=${CONFIDENCE:-0.95}
+# Starting processes R0 (§5.3: >= 12 at 95 %, >= 16 at 99 %); MAX_SESSIONS caps the total.
+if [[ $CONFIDENCE == 0.99 ]]; then SESSIONS=${SESSIONS:-16}; else SESSIONS=${SESSIONS:-12}; fi
+MAX_SESSIONS=${MAX_SESSIONS:-40}
+PLAN_GAIN=${PLAN_GAIN:-}  # optional: plan for 'superior' at this assumed gain (> THRESHOLD)
 BLOCKS=${BLOCKS:-2}       # ABBA/BAAB blocks per process (averaged inside the process)
 BATCH=${BATCH:-auto}      # formal: the frozen N:K table from Gate 2; auto: session 1 calibrates, the rest reuse its K
-CONFIDENCE=${CONFIDENCE:-0.95}
 THRESHOLD=${THRESHOLD:-0.01}
 DIAG=${DIAG:-1}           # 1: also record a PMU-off K=1 stream for the §5.2 diagnosis
 DIAG_REPS=${DIAG_REPS:-100}
+if (( MAX_SESSIONS < SESSIONS )); then
+    echo "exp06: MAX_SESSIONS=$MAX_SESSIONS < SESSIONS=$SESSIONS" >&2; exit 1
+fi
 
 out_dir="results/$(hostname)/exp06_software_prefetch"
 mkdir -p "$out_dir"
@@ -39,14 +46,17 @@ cmake --build build -j
 taskset -c "$CORE" ./build/verify --impl avx2_unroll,avx2_prefetch --threads 1
 
 # Paired Tier 2 comparison between default v5 and v6 (A = avx2_unroll, B = avx2_prefetch).
-# Odd sessions run the sizes in the given order, even sessions in reverse.
+# Odd sessions run the sizes in the given order, even sessions in reverse; every session
+# runs all sizes, so later sessions have the same history as the starting ones.
 IFS=, read -ra size_list <<< "$SIZES"
 reversed=$(printf '%s\n' "${size_list[@]}" | tac | paste -sd, -)
 metas=()
-for ((s = 1; s <= SESSIONS; ++s)); do
-    sizes=$SIZES
+ci_args=(--base avx2_unroll --new avx2_prefetch --confidence "$CONFIDENCE" --threshold "$THRESHOLD")
+if [[ -n $PLAN_GAIN ]]; then ci_args+=(--plan-gain "$PLAN_GAIN"); fi
+
+run_session() {
+    local s=$1 sizes=$SIZES meta="$out_dir/$stamp-meta-$1.json"
     if (( s % 2 == 0 )); then sizes=$reversed; fi
-    meta="$out_dir/$stamp-meta-$s.json"
     metas+=("$meta")
     taskset -c "$CORE" ./build/bench --impl avx2_unroll,avx2_prefetch --design abba \
         --blocks "$BLOCKS" --batch "$BATCH" --sizes "$sizes" --threads 1 \
@@ -61,13 +71,30 @@ for e in json.load(open(sys.argv[1]))["batch"]:
     if ks.setdefault(e["N"], e["K"]) != e["K"]:
         sys.exit("N=%d: labels calibrated different K" % e["N"])
 print(",".join(f"{n}:{k}" for n, k in sorted(ks.items())))' "$meta")
-        echo "exp06: K frozen from session 1 for sessions 2..$SESSIONS: --batch $BATCH"
+        echo "exp06: K frozen from session 1 for all later sessions: --batch $BATCH"
     fi
-done
-# Exit 2 (fewer than two processes with complete blocks for some size) stops the script.
-python3 scripts/tier2_ci.py "$raw_csv" --meta "${metas[@]}" \
-    --base avx2_unroll --new avx2_prefetch \
-    --confidence "$CONFIDENCE" --threshold "$THRESHOLD" --csv "$ci_csv"
+}
+
+for ((s = 1; s <= SESSIONS; ++s)); do run_session "$s"; done
+
+# Blind plan (§5.3): read only s_R, fix the total once. Exit 2 (a size without two
+# complete processes) stops the script.
+plan=$(python3 scripts/tier2_ci.py "$raw_csv" --meta "${metas[@]}" "${ci_args[@]}" --plan-only)
+echo "$plan"
+need=${plan##*processes_needed_max=}
+target=$SESSIONS
+if [[ $need == none ]] || (( need > MAX_SESSIONS )); then
+    echo "warning: exp06: plan needs ${need} processes > MAX_SESSIONS=$MAX_SESSIONS;" \
+         "not extending. Between-process spread is unusually large: check for" \
+         "between-process modes or interference (§5.2) before a formal run." >&2
+elif (( need > SESSIONS )); then
+    target=$(( need + need % 2 ))  # even total keeps forward/reverse size orders balanced
+    (( target > MAX_SESSIONS )) && target=$need
+    echo "exp06: extending from $SESSIONS to $target processes"
+fi
+for ((s = SESSIONS + 1; s <= target; ++s)); do run_session "$s"; done
+
+python3 scripts/tier2_ci.py "$raw_csv" --meta "${metas[@]}" "${ci_args[@]}" --csv "$ci_csv"
 
 # §5.2: unaveraged single-call times (K=1, PMU off) for histograms / ECDFs before any
 # median is reported. Not part of the interval.
