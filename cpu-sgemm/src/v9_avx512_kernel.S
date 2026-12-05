@@ -16,16 +16,18 @@
  *   - zmm24,25 : packed B[p, 0..15] and B[p, 16..31]
  *   - zmm26    : broadcast A[r, p]
  */
-#ifndef SGEMM_PREFETCH_A_LINES
-#define SGEMM_PREFETCH_A_LINES 2
+#include "sgemm_tuned.h"  /* locked v9 prefetch distances; -D still overrides */
+
+#ifndef SGEMM_V9_PREFETCH_A_LINES
+#define SGEMM_V9_PREFETCH_A_LINES 2
 #endif
 
-#ifndef SGEMM_PREFETCH_B_LINES
-#define SGEMM_PREFETCH_B_LINES 2
+#ifndef SGEMM_V9_PREFETCH_B_LINES
+#define SGEMM_V9_PREFETCH_B_LINES 2
 #endif
 
-#if SGEMM_PREFETCH_A_LINES < 0 || SGEMM_PREFETCH_A_LINES > 4 || \
-    SGEMM_PREFETCH_B_LINES < 0 || SGEMM_PREFETCH_B_LINES > 4
+#if SGEMM_V9_PREFETCH_A_LINES < 0 || SGEMM_V9_PREFETCH_A_LINES > 4 || \
+    SGEMM_V9_PREFETCH_B_LINES < 0 || SGEMM_V9_PREFETCH_B_LINES > 4
 #error "assembly prefetch distance exceeds 256B workspace padding"
 #endif
 
@@ -104,16 +106,16 @@ sgemm_asm_12x32:
     .p2align 4
 
 .Lfour:
-#if SGEMM_PREFETCH_A_LINES > 0
+#if SGEMM_V9_PREFETCH_A_LINES > 0
     /* 4 * 48 B = 192 B (3 cache lines) per 4-step group; tail covered by 256 B padding. */
     .irp off, 0,64,128
-        prefetcht0 (64*SGEMM_PREFETCH_A_LINES+\off)(%rsi)
+        prefetcht0 (64*SGEMM_V9_PREFETCH_A_LINES+\off)(%rsi)
     .endr
 #endif
-#if SGEMM_PREFETCH_B_LINES > 0
+#if SGEMM_V9_PREFETCH_B_LINES > 0
     /* 4 * 128 B = 512 B (8 cache lines) per 4-step group; tail covered by 256 B padding. */
     .irp off, 0,64,128,192,256,320,384,448
-        prefetcht0 (64*SGEMM_PREFETCH_B_LINES+\off)(%rdx)
+        prefetcht0 (64*SGEMM_V9_PREFETCH_B_LINES+\off)(%rdx)
     .endr
 #endif
     .rept 4

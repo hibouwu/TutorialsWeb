@@ -24,9 +24,9 @@ v8 后有两条路线。v9 保留 v8 的打包和分块，提供单核汇编对�
 | v13 | `omp_params_tuned` | 独立的多核五参数，默认 8×32 微内核 |
 | 对照 | `openblas` | 多线程 LP64 OpenBLAS，服从同一线程配置 |
 
-带 `tuned` 的名称沿用路线图。当前五参数为建模初值。按 `(MR, NR, MC, NC, KC)` 排列，v4–v6 为 `(8, 8, 64, 256, 256)`，v7 为 `(6, 16, 144, 480, 256)`，v8–v12 为 `(12, 32, 144, 480, 160)`，v13 为 `(8, 32, 96, 512, 384)`。通过 C 编译宏覆盖，例如 `-DCMAKE_C_FLAGS="-DSGEMM_V13_MC=120 -DSGEMM_V13_MR=12"`。对应前缀为 `SGEMM_PACK_`、`SGEMM_V7_`、`SGEMM_V8_`、`SGEMM_V13_`。AVX-512 支持 16 或 32 列。覆盖 v8 形状后，只要形状有效且不同于 12×32，v9 自动使用同一 C 微内核。v2–v3 的块宽由 `SGEMM_BS` 控制。
+带 `tuned` 的名称沿用路线图。每个版本使用自己的一组参数宏，前缀为 `SGEMM_V<k>_`（如 `SGEMM_V6_MR`、`SGEMM_V13_KC`），v2、v3 的块宽为 `SGEMM_V2_BS`、`SGEMM_V3_BS`。源码中的默认值是建模初值，按 `(MR, NR, MC, NC, KC)` 排列，v4–v6 为 `(8, 8, 64, 256, 256)`，v7 为 `(6, 16, 144, 480, 256)`，v8–v12 为 `(12, 32, 144, 480, 160)`，v13 为 `(8, 32, 96, 512, 384)`。正式参数由 `experiments/search.sh` 搜参后锁定在 `src/sgemm_tuned.h`（[实验方案](docs/EXPERIMENT_PLAN.md) §3），优先于源码默认值；C 编译宏又优先于锁定值，例如 `-DCMAKE_C_FLAGS="-DSGEMM_V13_MC=120 -DSGEMM_V13_MR=12"`。CSV 与 meta 的 `params` 列记录每个内核实际编进去的参数。AVX-512 支持 16 或 32 列。v9 的形状只要有效且不同于 12×32，就改用 C 微内核。
 
-工作区按需扩容，微面板起点按 64 B 对齐，分配末尾保留 256 B 零填充。每个线程复用自己的 A、B 缓冲，调用线程另有一块可借给整个 OpenMP 团队的共享 B。微内核预取距离 `SGEMM_PREFETCH_A_LINES`、`SGEMM_PREFETCH_B_LINES` 的单位为缓存行，范围 0–4，0 关闭该流。原矩阵打包分别使用 `SGEMM_PACK_A_LINES` 和 `SGEMM_PACK_B_ROWS`。在启用预取的版本中，`SGEMM_PREFETCH_C=1` 在计算前预取 C 的有效行，默认为 0。`SGEMM_SCHEDULE_FENCE` 默认取 1，可单独置 0 关闭双向量 C 微内核的编译器调度屏障。
+工作区按需扩容，微面板起点按 64 B 对齐，分配末尾保留 256 B 零填充。每个线程复用自己的 A、B 缓冲，调用线程另有一块可借给整个 OpenMP 团队的共享 B。v6 起的版本有预取参数：微内核预取距离 `SGEMM_V<k>_PREFETCH_A_LINES`、`SGEMM_V<k>_PREFETCH_B_LINES` 的单位为缓存行，范围 0–4，0 关闭该流（v9 的汇编内核读同一对宏）；原矩阵打包分别使用 `SGEMM_V<k>_PACK_A_LINES` 和 `SGEMM_V<k>_PACK_B_ROWS`；`SGEMM_V<k>_PREFETCH_C=1` 在计算前预取 C 的有效行，默认为 0。v7 起的 `SGEMM_V<k>_SCHEDULE_FENCE` 默认取 1，置 0 关闭双向量 C 微内核的编译器调度屏障。
 
 ## 构建和校验
 
@@ -52,7 +52,7 @@ max|C - C_ref| ≤ 1e-5 × N × max|A| × max|B|
 
 ## 测量与复现
 
-测量规则以 [docs/METHODOLOGY.md](docs/METHODOLOGY.md) 为准（下文“§x.y”指其章节）。正式实验按 §4.1 锁定非睿频基准档。`setup_env.sh` 的 `FREQ` 默认 4000MHz，正式测量须显式传 `FREQ=2401MHz`。
+测量规则以 [docs/METHODOLOGY.md](docs/METHODOLOGY.md) 为准（下文“§x.y”指其章节）。正式实验按 §4.1 锁定非睿频基准档，并满足其后台条件（电池不在充电、关闭 WiFi、不开 IDE 和编码代理）；实验脚本开头由 `scripts/preflight.sh` 检查，不满足即拒绝运行，`FORCE=1` 强制运行的结果不作正式结果；用 `scripts/measure.sh <脚本>` 运行可在测量期间自动关闭 WiFi、结束后恢复。`setup_env.sh` 的 `FREQ` 默认 4000MHz，正式测量须显式传 `FREQ=2401MHz`。
 
 环境脚本需要 root 权限，CPU 列表优先读取 `CPUS`（如 `0-7`、`0-3,8-11`、`0-15`），未设时读取 `CORE`，默认逻辑核 2。setup 在修改前把涉及的 cpufreq policy 的 governor、最低/最高频率，以及 policy 和全局 Boost 的原值写入 `/run/cpu-sgemm-env.snapshot`。全局 Boost 从开切到关时可能影响其他 CPU，因此快照覆盖所有 policy；频率和 governor 设置仍只针对所选核。已有待恢复的快照时，重复 setup 会退出。随后脚本关闭 Boost，设置 performance 和目标频率，并清理页缓存。restore 按快照恢复并回读，成功后删除快照；没有快照时，按所选核回退到 powersave、800–5500 MHz 并启用 Boost。
 
@@ -62,7 +62,7 @@ CPUS=0-7 ./scripts/run_all.sh --threads 8
 sudo ./scripts/restore_env.sh
 ```
 
-正式对比使用 [experiments/](experiments/README.md) 下的分步脚本（一步一脚本，产物互不混杂）。`run_all.sh` 只做 Tier 1 总览：
+正式实验按[实验方案](docs/EXPERIMENT_PLAN.md)的循环使用 [experiments/](experiments/README.md) 下的脚本：搜参（`search.sh`）、瓶颈剖析（`profile.sh`）、曲线扫描（`curve_1t.sh`）和配对比较（`paired_1t.sh`）。`run_all.sh` 只做 Tier 1 总览：
 - 逐核检查 governor；
 - 构建后用 `verify` 校验；
 - 在一个进程里测量全部实现，输出 `results/<主机名>/<时间戳>{.csv,-raw.csv,-meta.json}`。
@@ -73,6 +73,25 @@ sudo ./scripts/restore_env.sh
 taskset -c 2 ./build/bench --impl naive,openblas --sizes 64,128,256 --reps 10 \
     --raw build/smoke-raw.csv --csv build/smoke.csv --meta build/smoke-meta.json
 ```
+
+### 预实验（§6.1）
+
+正式实验之前先做一次预实验，确认机器、系统设置和测量程序可信，并定下后面要用的参数（是否拆流、公共 K 表、调度方式）。测量代码、构建方式、策略或隔离方式改动后要重做。脚本在 `scripts/prelim/`，结果写到 `results/prelim/<时间戳>-<模式>/`（不进 git）。
+
+| 项目 | 怎么跑 | 看什么 |
+| :--- | :--- | :--- |
+| 链路核验 | 手动：bench 的 `--pmu-coverage`、`--empty-window`；PMU 开关偏移用 `scripts/prelim/pmu_offset.py` 分析 | 覆盖偏差 < 0.05%；空窗口与 PMU 偏移决定是否拆流 |
+| 频率稳定性检验 | `ONLY=freq` | `freq-report.txt`：相邻批频率比超过 0.25% 的次数、C/R 趋势、核间离散 |
+| 核隔离裁决 | 暂未执行，默认普通调度 | |
+| A/A 零点检查 | `ONLY=aa` | `aa-1T-ci.txt`、`aa-8T-ci.txt`：每个尺寸都是 `equivalent`（θ = 0.5%）；冻结的 K 表在 `aa-ktable-*.txt` |
+
+```bash
+sudo env CPUS=0-31 FREQ=2401MHz ./scripts/setup_env.sh
+scripts/measure.sh bash scripts/prelim/run.sh             # 频率稳定性 + A/A，约 25 分钟
+ONLY=freq scripts/measure.sh bash scripts/prelim/run.sh   # 只测频率稳定性，约 8 分钟
+```
+
+在纯终端里运行，不开 VS Code、IDE agent 和 Claude Code，运行期间不用桌面。`ONLY=aa` 只做 A/A（约 17 分钟）；`ONLY=aa-order` 是可选的 A/A 列表顺序测试（约 7 分钟）。
 
 ### bench 的测量方式
 
@@ -95,8 +114,8 @@ taskset -c 2 ./build/bench --impl naive,openblas --sizes 64,128,256 --reps 10 \
 - **硬件计数器**（`--pmu auto|on|off`）：用可继承的 `cycles:u`、`ref-cycles:u` 和 `task-clock` 分解 $W/T_\text{wall} = (W/C_u)(C_u/T_\text{proc})(T_\text{proc}/T_\text{wall})$（§3.2）。
   - 需要 `perf_event_paranoid ≤ 2`。
   - 打不开计数器时，`auto` 退回进程 CPU 时钟并告警，`on` 直接报错。
-- **Gate 1 探针**（§6.1）：`--pmu-coverage` 和 `--empty-window`，两者分开运行。
-- **退出码**：0 正常；1 出错；2 表示请求的 Gate 1 探针在采集完成后没有任何有效批。
+- **链路核验探针**（§6.1）：`--pmu-coverage` 和 `--empty-window`，两者分开运行。
+- **退出码**：0 正常；1 出错；2 表示请求的链路核验探针在采集完成后没有任何有效批。
 - **输出**（§6.2），所有统计量都不截尾：
   - `--raw`：每批一行，追加写入；
   - `--csv`：每个 `(候选, N)` 一行，追加写入。列含 `min_s`、`median_s`、`call_p95/p99_s`（仅 K=1）、`batch_mean_p95/p99_s`、以中位耗时计的 `gflops`、`flop_per_cycle`、`cycles_per_cpu_s`、`occupancy`、`freq_ratio`、`cpu_time_source`；
@@ -105,7 +124,7 @@ taskset -c 2 ./build/bench --impl naive,openblas --sizes 64,128,256 --reps 10 \
 - **Tier 2 统计**（§5.3）：`scripts/tier2_ci.py` 读取 raw 和每个进程的 meta。**推断单位是独立进程**，不是块。
   - 计算顺序：槽内中位数 → 块内配对对数差 → 进程内对块求均值 → 跨进程的 t 区间。
   - 剔除规则：结构不完整的块（不是完整的 ABBA/BAAB 或 Williams 周期、批数不足、块内 K 不一致）会被剔除并写明原因。
-  - 配置不同的进程分开报告，不会合并；所以同一比较的所有进程须用同一 K 表（exp06 在 `BATCH=auto` 时由第一个进程标定后冻结）。
+  - 配置不同的进程分开报告，不会合并；所以同一比较的所有进程须用同一 K 表（`experiments/lib.sh` 的 `paired_compare` 在 `BATCH=auto` 时由第一个进程标定后冻结）。
   - 输出：几何加速比、增益 g 的 95%/99% 置信区间和判定结论、各进程的效应、要达到指定功效所需的进程数（非中心 t），以及配对频率比检查（超过 0.25% 时向 stderr 告警）。
   - 多个比较须同时成立时加 `--comparisons M`（Bonferroni）。
   - `--plan-only`：盲态定容，只输出进程间标准差和所需进程数，不显示效应、区间和判定；最后一行是 `processes_needed_max=<n|none>`。
@@ -124,15 +143,15 @@ python3 scripts/tier2_ci.py raw.csv --meta meta-*.json --base avx2_unroll --new 
 python3 scripts/plot.py build/smoke.csv -o build/gflops.svg
 ```
 
-横轴 N 使用以 2 为底的对数刻度，纵轴为 GFLOPS。每条线对应同一组 `(impl, threads, affinity, params)`，不同 CPU 列表或分块参数分别绘线。旧 CSV 缺少 `threads` 时按 1 线程读取，缺少 `affinity` 时标为 unknown，缺少 `params` 时标为 `-`。同一条线在同一规模的多轮测量取 GFLOPS 算术平均值。
+横轴 N 使用以 2 为底的对数刻度，纵轴为 GFLOPS。每条线对应同一组 `(label, threads, affinity, params)`（label 默认等于实现名），不同 CPU 列表或分块参数分别绘线。旧 CSV 缺少 `threads` 时按 1 线程读取，缺少 `affinity` 时标为 unknown，缺少 `params` 时标为 `-`。同一条线在同一规模的多轮测量取 GFLOPS 算术平均值。
 
 ## 新增一个版本
 
 1. 新建 `src/vN_xxx.c`（N 换成数字），定义与 `sgemm_fn` 签名一致的函数。它要接受任意受支持的正整数尺寸，包括非整块边长。
-2. 在 `src/registry.c` 的 `TUTORIAL_KERNELS(X)` 或 `PARALLEL_KERNELS(X)` 中按版本顺序登记，如下所示。行尾反斜杠用于连接下一项。
+2. 在 `src/registry.c` 的 `TUTORIAL_KERNELS(X)` 或 `PARALLEL_KERNELS(X)` 中按版本顺序登记，如下所示。行尾反斜杠用于连接下一项。第三项是参数字符串：没有可调参数时写 `no_params`；有参数时，参数宏命名为 `SGEMM_VN_*`，源码中导出 `const char sgemm_vN_params[]`（用 `src/runtime.h` 的 `SGEMM_BLOCK_STR` 等宏拼接），并在 `registry.c` 中声明。
 
    ```c
-   X("xxx", xxx_sgemm) \
+   X("xxx", xxx_sgemm, no_params) \
    ```
 
 3. 运行 `cmake --build build -j`。CMake 自动收集 `src/v[0-9]*.c`，注册表同时生成函数声明和条目。用 `taskset -c 2 ./build/verify --impl xxx` 校验，通过后即可用 `taskset -c 2 ./build/bench --impl xxx` 测量（bench 默认拒绝未绑核的放置，见上文）。

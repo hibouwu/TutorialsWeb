@@ -6,6 +6,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+source scripts/preflight.sh
+measurement_preflight exp13  # §4.1 conditions; FORCE=1 for an informal run
 SIZES=${SIZES:-64,128,256,511,512,513,1023,1024,1025,2048}
 CCD_8_0=${CCD_8_0:-0-7}
 CCD_4_4=${CCD_4_4:-0-3,8-11}

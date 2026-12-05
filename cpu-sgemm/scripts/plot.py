@@ -17,7 +17,7 @@ def main():
     with open(args.csv, newline="", encoding="utf-8") as source:
         for row in csv.DictReader(source):
             key = (
-                row["impl"],
+                row.get("label") or row["impl"],  # label: impl unless renamed (name:label)
                 int(row.get("threads") or 1),
                 row.get("affinity") or "unknown",
                 row.get("params") or "-",

@@ -14,30 +14,30 @@
 #include <immintrin.h>
 #include <string.h>
 
-#ifndef SGEMM_PACK_MR
-#define SGEMM_PACK_MR 8
+#ifndef SGEMM_V4_MR
+#define SGEMM_V4_MR 8
 #endif
-#define MR SGEMM_PACK_MR
+#define MR SGEMM_V4_MR
 
-#ifndef SGEMM_PACK_NR
-#define SGEMM_PACK_NR 8
+#ifndef SGEMM_V4_NR
+#define SGEMM_V4_NR 8
 #endif
-#define NR SGEMM_PACK_NR
+#define NR SGEMM_V4_NR
 
-#ifndef SGEMM_PACK_MC
-#define SGEMM_PACK_MC 64
+#ifndef SGEMM_V4_MC
+#define SGEMM_V4_MC 64
 #endif
-#define MC SGEMM_PACK_MC
+#define MC SGEMM_V4_MC
 
-#ifndef SGEMM_PACK_NC
-#define SGEMM_PACK_NC 256
+#ifndef SGEMM_V4_NC
+#define SGEMM_V4_NC 256
 #endif
-#define NC SGEMM_PACK_NC
+#define NC SGEMM_V4_NC
 
-#ifndef SGEMM_PACK_KC
-#define SGEMM_PACK_KC 256
+#ifndef SGEMM_V4_KC
+#define SGEMM_V4_KC 256
 #endif
-#define KC SGEMM_PACK_KC
+#define KC SGEMM_V4_KC
 
 #define LANES 8
 #define GROUPS (NR / LANES)
@@ -46,6 +46,9 @@ _Static_assert(MC > 0 && MC <= SGEMM_MAX_N && NC > 0 && NC <= SGEMM_MAX_N &&
                KC > 0 && KC <= SGEMM_MAX_N, "invalid macro block size");
 _Static_assert(MR > 0 && MR <= 32 && (NR == LANES || NR == 2 * LANES),
                "unsupported AVX2 register tile");
+
+/* The values above, for the `params` column of the logs (registry.c). */
+const char sgemm_v4_params[] = SGEMM_BLOCK_STR(MR, NR, MC, NC, KC);
 
 static inline int min_int(int a, int b) {
     if (a < b) {

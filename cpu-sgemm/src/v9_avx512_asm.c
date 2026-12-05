@@ -8,48 +8,48 @@
 #include <immintrin.h>
 #include <string.h>
 
-#ifndef SGEMM_V8_MR
-#define SGEMM_V8_MR 12
+#ifndef SGEMM_V9_MR
+#define SGEMM_V9_MR 12
 #endif
-#define MR SGEMM_V8_MR
+#define MR SGEMM_V9_MR
 
-#ifndef SGEMM_V8_NR
-#define SGEMM_V8_NR 32
+#ifndef SGEMM_V9_NR
+#define SGEMM_V9_NR 32
 #endif
-#define NR SGEMM_V8_NR
+#define NR SGEMM_V9_NR
 
-#ifndef SGEMM_V8_MC
-#define SGEMM_V8_MC 144
+#ifndef SGEMM_V9_MC
+#define SGEMM_V9_MC 144
 #endif
-#define MC SGEMM_V8_MC
+#define MC SGEMM_V9_MC
 
-#ifndef SGEMM_V8_NC
-#define SGEMM_V8_NC 480
+#ifndef SGEMM_V9_NC
+#define SGEMM_V9_NC 480
 #endif
-#define NC SGEMM_V8_NC
+#define NC SGEMM_V9_NC
 
-#ifndef SGEMM_V8_KC
-#define SGEMM_V8_KC 160
+#ifndef SGEMM_V9_KC
+#define SGEMM_V9_KC 160
 #endif
-#define KC SGEMM_V8_KC
+#define KC SGEMM_V9_KC
 
-#ifndef SGEMM_PREFETCH_A_LINES
-#define SGEMM_PREFETCH_A_LINES 2
+#ifndef SGEMM_V9_PREFETCH_A_LINES
+#define SGEMM_V9_PREFETCH_A_LINES 2
 #endif
-#ifndef SGEMM_PREFETCH_B_LINES
-#define SGEMM_PREFETCH_B_LINES 2
+#ifndef SGEMM_V9_PREFETCH_B_LINES
+#define SGEMM_V9_PREFETCH_B_LINES 2
 #endif
-#ifndef SGEMM_PACK_A_LINES
-#define SGEMM_PACK_A_LINES 1
+#ifndef SGEMM_V9_PACK_A_LINES
+#define SGEMM_V9_PACK_A_LINES 1
 #endif
-#ifndef SGEMM_PACK_B_ROWS
-#define SGEMM_PACK_B_ROWS 1
+#ifndef SGEMM_V9_PACK_B_ROWS
+#define SGEMM_V9_PACK_B_ROWS 1
 #endif
-#ifndef SGEMM_PREFETCH_C
-#define SGEMM_PREFETCH_C 0
+#ifndef SGEMM_V9_PREFETCH_C
+#define SGEMM_V9_PREFETCH_C 0
 #endif
-#ifndef SGEMM_SCHEDULE_FENCE
-#define SGEMM_SCHEDULE_FENCE 1
+#ifndef SGEMM_V9_SCHEDULE_FENCE
+#define SGEMM_V9_SCHEDULE_FENCE 1
 #endif
 
 #define LANES 16
@@ -59,12 +59,18 @@ _Static_assert(MC > 0 && MC <= SGEMM_MAX_N && NC > 0 && NC <= SGEMM_MAX_N &&
                KC > 0 && KC <= SGEMM_MAX_N, "invalid macro block size");
 _Static_assert(MR > 0 && MR <= 32 && (NR == LANES || NR == 2 * LANES),
                "unsupported AVX-512 register tile");
-_Static_assert(SGEMM_PREFETCH_A_LINES >= 0 && SGEMM_PREFETCH_B_LINES >= 0 &&
-               SGEMM_PREFETCH_A_LINES <= PREFETCH_PADDING / CACHE_LINE &&
-               SGEMM_PREFETCH_B_LINES <= PREFETCH_PADDING / CACHE_LINE,
+_Static_assert(SGEMM_V9_PREFETCH_A_LINES >= 0 && SGEMM_V9_PREFETCH_B_LINES >= 0 &&
+               SGEMM_V9_PREFETCH_A_LINES <= PREFETCH_PADDING / CACHE_LINE &&
+               SGEMM_V9_PREFETCH_B_LINES <= PREFETCH_PADDING / CACHE_LINE,
                "prefetch exceeds 256B workspace padding");
-_Static_assert(SGEMM_PACK_A_LINES >= 0 && SGEMM_PACK_B_ROWS >= 0,
+_Static_assert(SGEMM_V9_PACK_A_LINES >= 0 && SGEMM_V9_PACK_B_ROWS >= 0,
                "invalid packing prefetch distance");
+
+/* The values above, for the `params` column of the logs (registry.c). */
+const char sgemm_v9_params[] = SGEMM_BLOCK_STR(MR, NR, MC, NC, KC)
+    SGEMM_PF_STR(SGEMM_V9_PREFETCH_A_LINES, SGEMM_V9_PREFETCH_B_LINES,
+                 SGEMM_V9_PACK_A_LINES, SGEMM_V9_PACK_B_ROWS, SGEMM_V9_PREFETCH_C)
+    SGEMM_FENCE_STR(SGEMM_V9_SCHEDULE_FENCE);
 
 /* Hand-written System V AMD64 AVX-512 assembly kernel in src/v9_avx512_kernel.S. */
 void sgemm_asm_12x32(int depth, const float *a, const float *b, float *c,
@@ -94,10 +100,10 @@ static inline void pack_a(int lda, int rows, int depth, const float *a, float *p
         for (int p = 0; p < depth; ++p) {
             for (int r = 0; r < valid; ++r) {
                 const float *row = a + (size_t)(ir + r) * (size_t)lda;
-                if (SGEMM_PACK_A_LINES > 0 &&
+                if (SGEMM_V9_PACK_A_LINES > 0 &&
                     p % 16 == 0 &&
-                    SGEMM_PACK_A_LINES <= (depth - 1 - p) / 16) {
-                    const float *pf = row + p + (size_t)16 * SGEMM_PACK_A_LINES;
+                    SGEMM_V9_PACK_A_LINES <= (depth - 1 - p) / 16) {
+                    const float *pf = row + p + (size_t)16 * SGEMM_V9_PACK_A_LINES;
                     _mm_prefetch((const char *)pf, _MM_HINT_T0);
                 }
                 packed[(size_t)p * MR + r] = row[p];
@@ -112,8 +118,8 @@ static inline void pack_a(int lda, int rows, int depth, const float *a, float *p
 
 static inline void pack_b_panel(int lda, int cols, int depth, const float *b, float *packed) {
     for (int p = 0; p < depth; ++p) {
-        if (SGEMM_PACK_B_ROWS > 0 && SGEMM_PACK_B_ROWS < depth - p) {
-            const float *pf = b + ((size_t)p + SGEMM_PACK_B_ROWS) * (size_t)lda;
+        if (SGEMM_V9_PACK_B_ROWS > 0 && SGEMM_V9_PACK_B_ROWS < depth - p) {
+            const float *pf = b + ((size_t)p + SGEMM_V9_PACK_B_ROWS) * (size_t)lda;
             _mm_prefetch((const char *)pf, _MM_HINT_T0);
         }
         const float *src_row = b + (size_t)p * (size_t)lda;
@@ -160,7 +166,7 @@ static inline __attribute__((always_inline)) void outer_product(
         for (int g = 0; g < GROUPS; ++g) {
             acc[r][g] = _mm512_fmadd_ps(av, bv[g], acc[r][g]);
         }
-#if SGEMM_SCHEDULE_FENCE && GROUPS == 2
+#if SGEMM_V9_SCHEDULE_FENCE && GROUPS == 2
         __asm__ volatile ("" : "+v"(acc[r][0]), "+v"(acc[r][1]) : : "memory");
 #endif
     }
@@ -169,7 +175,7 @@ static inline __attribute__((always_inline)) void outer_product(
 static __attribute__((noinline)) void microkernel(int depth, const float *a, const float *b,
                                                   float *c, int ldc, int rows, int cols,
                                                   int first_k) {
-    if (SGEMM_PREFETCH_C) {
+    if (SGEMM_V9_PREFETCH_C) {
         for (int r = 0; r < rows; ++r) {
             for (int col = 0; col < cols; col += 16) {
                 _mm_prefetch((const char *)(c + (size_t)r * (size_t)ldc + col), _MM_HINT_T0);
@@ -205,8 +211,8 @@ static __attribute__((noinline)) void microkernel(int depth, const float *a, con
 
     size_t p = 0;
     for (; p + 4 <= (size_t)depth; p += 4) {
-        prefetch_group(a, p, MR, SGEMM_PREFETCH_A_LINES);
-        prefetch_group(b, p, NR, SGEMM_PREFETCH_B_LINES);
+        prefetch_group(a, p, MR, SGEMM_V9_PREFETCH_A_LINES);
+        prefetch_group(b, p, NR, SGEMM_V9_PREFETCH_B_LINES);
         outer_product(acc, a + (p + 0) * MR, b + (p + 0) * NR);
         outer_product(acc, a + (p + 1) * MR, b + (p + 1) * NR);
         outer_product(acc, a + (p + 2) * MR, b + (p + 2) * NR);

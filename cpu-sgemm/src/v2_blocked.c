@@ -1,6 +1,6 @@
 /*
  * Step v2 (registered as "blocked"):
- *   Single change from v1: add 3D cache tiling (ii, kk, jj) of block edge SGEMM_BS.
+ *   Single change from v1: add 3D cache tiling (ii, kk, jj) of block edge SGEMM_V2_BS.
  *
  * Motivation:
  *   - Keeps active A, B, and C sub-blocks resident in L1/L2 cache when N exceeds
@@ -11,11 +11,14 @@
 #include "runtime.h"
 #include <string.h>
 
-#ifndef SGEMM_BS
-#define SGEMM_BS 64
+#ifndef SGEMM_V2_BS
+#define SGEMM_V2_BS 64
 #endif
 
-_Static_assert(SGEMM_BS > 0 && SGEMM_BS <= SGEMM_MAX_N, "invalid block size");
+_Static_assert(SGEMM_V2_BS > 0 && SGEMM_V2_BS <= SGEMM_MAX_N, "invalid block size");
+
+/* The values above, for the `params` column of the logs (registry.c). */
+const char sgemm_v2_params[] = "BS=" SGEMM_STR(SGEMM_V2_BS);
 
 static inline int min_int(int a, int b) {
     if (a < b) {
@@ -31,14 +34,14 @@ void blocked_sgemm(int N, const float *restrict A, const float *restrict B, floa
 
     memset(C, 0, (size_t)N * (size_t)N * sizeof(*C));
 
-    for (int ii = 0; ii < N; ii += SGEMM_BS) {
-        int i_end = min_int(ii + SGEMM_BS, N);
+    for (int ii = 0; ii < N; ii += SGEMM_V2_BS) {
+        int i_end = min_int(ii + SGEMM_V2_BS, N);
 
-        for (int kk = 0; kk < N; kk += SGEMM_BS) {
-            int k_end = min_int(kk + SGEMM_BS, N);
+        for (int kk = 0; kk < N; kk += SGEMM_V2_BS) {
+            int k_end = min_int(kk + SGEMM_V2_BS, N);
 
-            for (int jj = 0; jj < N; jj += SGEMM_BS) {
-                int j_end = min_int(jj + SGEMM_BS, N);
+            for (int jj = 0; jj < N; jj += SGEMM_V2_BS) {
+                int j_end = min_int(jj + SGEMM_V2_BS, N);
 
                 for (int i = ii; i < i_end; ++i) {
                     const float *a_row = A + (size_t)i * (size_t)N;

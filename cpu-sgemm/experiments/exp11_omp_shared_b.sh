@@ -4,6 +4,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+source scripts/preflight.sh
+measurement_preflight exp11  # §4.1 conditions; FORCE=1 for an informal run
 SIZES=${SIZES:-64,128,256,512,1024,2048}
 CCD0_CPUS=${CCD0_CPUS:-0-7}
 ALL_CPUS=${ALL_CPUS:-0-15}

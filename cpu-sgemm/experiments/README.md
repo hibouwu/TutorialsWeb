@@ -1,41 +1,70 @@
-# 分步实验指南
+# 实验脚本
 
-本目录按 [EVOLUTION.md](../docs/EVOLUTION.md) 的 14 个演进步骤拆分为独立实验脚本，一步一实验，产物各自输出到 `../results/<主机名>/expXX_<name>/`，避免把单核、消融和 16 核曲线混在一个文件里。
+本目录的脚本按[实验方案](../docs/EXPERIMENT_PLAN.md)组织正式实验。每个技术先搜参、锁定最优配置，再剖析瓶颈并据此写下预测，然后与下一个技术的最优配置正式比较，最后用下一个技术的剖析数据验证预测（方案 §1.1）。
 
-## 运行前锁频与恢复
+## 运行前的测量环境
 
-从 `cpu-sgemm/` 目录执行。单核实验锁在 2 号核，多核实验锁在物理核 `0-15`：
+从 `cpu-sgemm/` 目录执行。正式测量的环境与预实验时一致（METHODOLOGY §4.1、§6.1）：
+
+- 全部 32 个逻辑核锁在非睿频基准档（单核和多核实验都一样）；
+- 接交流电，电池已充满（不在充电）；
+- 关闭 WiFi：WiFi 驱动的内核工作线程会占用一个逻辑核的 35–65%，这个核还会被 `irqbalance` 换来换去；
+- 不开 VS Code、IDE agent 和 Claude Code，在纯终端里运行，测量期间不用桌面。
+
+每个脚本开头会用 `scripts/preflight.sh` 检查锁频、供电、WiFi 和这些进程，不满足就拒绝运行（是否在用桌面查不了）。`FORCE=1` 可以强制运行，但结果不算正式结果，输出目录名带 `-FORCED`，搜参也不会锁定参数。
+
+通过 `scripts/measure.sh` 运行：它在运行期间关闭 WiFi，结束后（包括 Ctrl-C 中断）重新打开，并阻止系统挂起。锁频需要 root，单独做：
 
 ```bash
-# 单核实验前（exp00 ~ exp09）
-sudo env CORE=2 FREQ=2401MHz ./scripts/setup_env.sh
-./experiments/exp00_naive_baseline.sh
-sudo ./scripts/restore_env.sh
-
-# 多核实验前（exp10 ~ exp13）
-sudo env CPUS=0-15 FREQ=2401MHz ./scripts/setup_env.sh
-./experiments/exp10_omp_ic.sh
-sudo ./scripts/restore_env.sh
+sudo env CPUS=0-31 FREQ=2401MHz ./scripts/setup_env.sh   # 测量前锁一次
+scripts/measure.sh ./experiments/search.sh v6
+sudo ./scripts/restore_env.sh                               # 全部测完后恢复
 ```
 
-## 实验列表
+建议先固定主机名（`sudo hostnamectl set-hostname <名字>`）：结果写在 `results/<主机名>/` 下，未固定时主机名会随网络变化（例如从 `fedora` 变成 `fedora.home`）。
 
-### Phase 1：单核演进（`exp00`–`exp09`，默认 `CORE=2`）
+## 单核阶段（v0–v9，默认 `CORE=2`）
 
-| 脚本 | 对比内容 | 可选控制变量 |
+| 脚本 | 作用（方案章节） | 主要设置 |
 | :--- | :--- | :--- |
-| `exp00_naive_baseline.sh` | `naive` vs 1T `openblas` | `MAX_SECONDS=30` |
-| `exp01_ikj_locality.sh` | `naive` vs `ikj` + 禁自动向量化标量 `ikj` 对照 | `RUN_PERF=1` 采集 L1d/L2/dTLB |
-| `exp02_cache_blocking.sh` | `ikj` vs `blocked`（含 `511/512/513`、扫 `SGEMM_BS`） | `BS_LIST=32,64,128` |
-| `exp03_avx2_register_tile.sh` | `blocked` vs `avx2_8x8`（寄存器驻留与 FMA） | `SIZES=...` |
-| `exp04_gotoblas_packing.sh` | `avx2_8x8` vs `avx2_gotoblas_pack`（消组冲突/TLB） | `RUN_PERF=1` |
-| `exp05_k_unroll.sh` | `avx2_gotoblas_pack` vs `avx2_unroll`（4x 展开） | `SIZES=...` |
-| `exp06_software_prefetch.sh` | `avx2_unroll` vs `avx2_prefetch`（Tier 2 ABBA 配对 + `tier2_ci.py` 置信区间；单流消融只作轮廓） | 两阶段：`SESSIONS` 个起步进程（默认 95% 时 12、99% 时 16）→ `tier2_ci.py --plan-only` 盲态定容 → 一次性补齐到所需进程数（`MAX_SESSIONS=40` 封顶，超出则告警不补）；`PLAN_GAIN`（可选，按“稳定超越”规划）`BLOCKS=2`（每进程块数）`BATCH=N:K,...`（正式会话冻结；`auto` 时由第 1 个进程标定后冻结给其余进程）`CONFIDENCE=0.99` `DIAG=1`（K=1 分布诊断流） |
-| `exp07_avx2_params_tuned.sh` | `avx2_prefetch` vs `avx2_params_tuned` vs `openblas` | `RUN_SEARCH=1` 搜参 |
-| `exp08_avx512_params_tuned.sh` | `avx2_params_tuned` vs `avx512_params_tuned` vs `openblas` | `RUN_SEARCH=1`（含同形状 `6x16` 对照） |
-| `exp09_avx512_asm.sh` | `avx512_params_tuned` vs `avx512_asm` vs `openblas` | `ROUNDS=4` 正反序交错配对 |
+| `search.sh vK` | 搜参并锁定（§3）：形状粗筛、分块细化、预取与开关、前 3 名复测；最优配置写入 `src/sgemm_tuned.h`，并用它重新编译 `build/` | `SIZES`（128–2048）、`ROUNDS=3`、`D_ROUNDS=8`、`SEED`、`LOCK` |
+| `profile.sh vK` | 剖析锁定后的配置（§4）：8 组 PMU 事件、4 个尺寸，输出 `summary.md` | `SIZES`（512,1023,1024,2048）；也可 `profile.sh openblas` |
+| `curve_1t.sh` | v0–v4 与 OpenBLAS 的 Tier 1 曲线（§5.1），附禁用自动向量化的 `ikj` 对照 | `PROCESSES=2`、`BLOCKS=2`、`MAX_SECONDS=10`、`NOVEC=1` |
+| `paired_1t.sh` | 相邻技术的 Tier 2 配对比较（§5.2）：步骤 05–09 与 `ref`（v9 vs OpenBLAS），只用留出尺寸；附预取单流消融（06）和同形状 YMM/ZMM 对照（08） | `STEPS`（如 `STEPS=06`）、`R0=12`、`MAX_SESSIONS=40`、`CONFIDENCE`、`BATCH`、`CONTROLS=1` |
+| `lib.sh` | 共用函数：运行前检查、输出目录与来源记录、构建、锁定检查、K 表冻结、两阶段配对比较 | — |
 
-### Phase 2：多核演进（`exp10`–`exp13`，默认 `OMP_PLACES=cores OMP_PROC_BIND=close`）
+各脚本开头的注释列出全部设置。通用的三个：
+
+- `QUICK=1`：几十秒的冒烟测试，只检查脚本本身，不是结果；
+- `FORCE=1`：环境检查不通过也继续，结果不正式；
+- `ALLOW_DEFAULTS=1`：曲线、配对与剖析脚本默认要求用到的版本已在 `sgemm_tuned.h` 中锁定参数，这个设置改用源码默认值，结果不正式。
+
+### 一步怎么推进
+
+以 v5 → v6 为例（方案 §1.1，记录写在 [`docs/STEP_LOG.md`](../docs/STEP_LOG.md)）：
+
+```bash
+scripts/measure.sh ./experiments/search.sh v5      # 锁定 v5（之后提交 sgemm_tuned.h）
+scripts/measure.sh ./experiments/profile.sh v5     # 剖析 v5，据此写判断和预测并提交
+scripts/measure.sh ./experiments/search.sh v6      # 锁定 v6
+STEPS=06 scripts/measure.sh ./experiments/paired_1t.sh   # 正式比较 v5 vs v6
+scripts/measure.sh ./experiments/profile.sh v6     # 剖析 v6，验证预测
+```
+
+v0–v4 的正式比较用 `curve_1t.sh` 一次给出。
+
+## 输出
+
+`results/<主机名>/<脚本>/<时间戳>/`（搜参与剖析多一层版本目录，如 `search/v6/<时间戳>/`），不进 git。每个目录都有：
+
+- `run.log`：完整输出；
+- `provenance.txt`：git 版本、未提交改动的统计（完整差异在 `uncommitted.patch`）、未跟踪文件的哈希、bench/verify 哈希、编译器与 CMake 设置、内核与微码、`sgemm_tuned.h` 的内容、本次运行的设置；
+- `env-start.txt`、`env-end.txt`、`interrupts-*.txt`：开始和结束时的频率、供电、温度、进程与各 CPU 的中断计数；
+- 脚本自身的副本。
+
+## 多核阶段（v10–v13）
+
+尚未改写：多核搜参与剖析、`curve_mt.sh`、`paired_mt.sh` 和 v13 的新实现（按 CCD 分层并行）放在方案 §8 的第 8 步。在此之前保留原来的 `exp10`–`exp13`；v10–v13 还没有锁定参数，用的是源码默认值：
 
 | 脚本 | 对比内容 | 可选控制变量 |
 | :--- | :--- | :--- |

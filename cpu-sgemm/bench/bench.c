@@ -227,7 +227,7 @@ static void close_pmu(struct pmu *p) {
     *p = (struct pmu){.on = false, .cycles_fd = -1, .ref_fd = -1, .task_fd = -1};
 }
 
-/* Gate 1 coverage probe: each worker opens a non-inherited cycles:u for itself. */
+/* Link-check coverage probe: each worker opens a non-inherited cycles:u for itself. */
 static void open_tid_counters(struct pmu *p, int team) {
     p->tid_count = team;
     p->tid_fds = allocate((size_t)team * sizeof(int));
@@ -974,7 +974,7 @@ static void usage(void) {
          "  --csv PATH           append per-candidate summaries (summary.csv schema)\n"
          "  --meta PATH          write the run's environment snapshot as JSON\n"
          "  --list               print implementation names\n"
-         "exit status: 0 ok, 1 error, 2 a requested Gate 1 probe got no valid batch");
+         "exit status: 0 ok, 1 error, 2 a requested link-check probe got no valid batch");
 }
 
 static double parse_duration(const char *value, double maximum) {
@@ -1639,7 +1639,7 @@ int main(int argc, char **argv) {
     free_placement(end_place);
     close_pmu(&pmu);
     if (gate_incomplete) {
-        fprintf(stderr, "Gate 1 probe incomplete: a requested probe got no valid batch\n");
+        fprintf(stderr, "link-check probe incomplete: a requested probe got no valid batch\n");
         return EXIT_GATE_INCOMPLETE;
     }
     return 0;

@@ -2,10 +2,27 @@
 #define SGEMM_RUNTIME_H
 
 #include "sgemm.h"
+#include "sgemm_tuned.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+/*
+ * Each parameterised kernel exports `const char sgemm_vK_params[]`, built from the macro
+ * values it was compiled with, for the `params` column of the CSV and meta logs
+ * (registry.c). Fields: MRxNR/MCxNCxKC, then the prefetch distances (pfa/pfb: A/B lines
+ * ahead in the microkernel; pka: A lines, pkb: B rows ahead while packing; pfc: C tile)
+ * and the schedule fence, where the kernel has them.
+ */
+#define SGEMM_STR1(x) #x
+#define SGEMM_STR(x) SGEMM_STR1(x)
+#define SGEMM_BLOCK_STR(mr, nr, mc, nc, kc) \
+    SGEMM_STR(mr) "x" SGEMM_STR(nr) "/" SGEMM_STR(mc) "x" SGEMM_STR(nc) "x" SGEMM_STR(kc)
+#define SGEMM_PF_STR(a, b, pa, pb, c) \
+    " pfa=" SGEMM_STR(a) " pfb=" SGEMM_STR(b) " pka=" SGEMM_STR(pa) " pkb=" SGEMM_STR(pb) \
+    " pfc=" SGEMM_STR(c)
+#define SGEMM_FENCE_STR(f) " fence=" SGEMM_STR(f)
 
 /*
  * Persistent packing buffer slots managed per OS thread via pthread TLS:

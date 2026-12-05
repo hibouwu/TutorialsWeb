@@ -11,11 +11,14 @@
 #include "runtime.h"
 #include <immintrin.h>
 
-#ifndef SGEMM_BS
-#define SGEMM_BS 64
+#ifndef SGEMM_V3_BS
+#define SGEMM_V3_BS 64
 #endif
 
-_Static_assert(SGEMM_BS > 0 && SGEMM_BS <= SGEMM_MAX_N, "invalid block size");
+_Static_assert(SGEMM_V3_BS > 0 && SGEMM_V3_BS <= SGEMM_MAX_N, "invalid block size");
+
+/* The values above, for the `params` column of the logs (registry.c). */
+const char sgemm_v3_params[] = "BS=" SGEMM_STR(SGEMM_V3_BS);
 
 static inline int min_int(int a, int b) {
     if (a < b) {
@@ -72,15 +75,15 @@ void avx2_8x8_sgemm(int N, const float *restrict A, const float *restrict B, flo
         return;
     }
 
-    for (int ii = 0; ii < N; ii += SGEMM_BS) {
-        int i_end = min_int(ii + SGEMM_BS, N);
+    for (int ii = 0; ii < N; ii += SGEMM_V3_BS) {
+        int i_end = min_int(ii + SGEMM_V3_BS, N);
 
-        for (int kk = 0; kk < N; kk += SGEMM_BS) {
-            int depth = min_int(SGEMM_BS, N - kk);
+        for (int kk = 0; kk < N; kk += SGEMM_V3_BS) {
+            int depth = min_int(SGEMM_V3_BS, N - kk);
             int first_k = (kk == 0);
 
-            for (int jj = 0; jj < N; jj += SGEMM_BS) {
-                int j_end = min_int(jj + SGEMM_BS, N);
+            for (int jj = 0; jj < N; jj += SGEMM_V3_BS) {
+                int j_end = min_int(jj + SGEMM_V3_BS, N);
 
                 for (int i = ii; i < i_end; i += 8) {
                     int tile_rows = min_int(8, i_end - i);

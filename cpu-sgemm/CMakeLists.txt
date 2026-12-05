@@ -15,11 +15,12 @@ endif()
 file(GLOB avx2_kernels CONFIGURE_DEPENDS src/v[3-7]_*.c)
 set_source_files_properties(${avx2_kernels} PROPERTIES COMPILE_OPTIONS "-mno-avx512f")
 
-# The documented C flag overrides also configure the preprocessed ASM tile.
+# The v9 prefetch overrides given in the C flags (search.sh) also configure the
+# preprocessed ASM tile, which reads the same macros and src/sgemm_tuned.h.
 function(forward_prefetch_flags flags condition)
     separate_arguments(options NATIVE_COMMAND "${flags}")
     foreach(opt IN LISTS options)
-        if(opt MATCHES "^-D(SGEMM_PREFETCH_[AB]_LINES)(=.*)?$")
+        if(opt MATCHES "^-D(SGEMM_V9_PREFETCH_[AB]_LINES)(=.*)?$")
             set_property(SOURCE src/v9_avx512_kernel.S APPEND PROPERTY
                          COMPILE_OPTIONS "$<${condition}:${opt}>")
         endif()
@@ -30,6 +31,9 @@ foreach(config IN ITEMS ${CMAKE_BUILD_TYPE} ${CMAKE_CONFIGURATION_TYPES})
     string(TOUPPER "${config}" upper)
     forward_prefetch_flags("${CMAKE_C_FLAGS_${upper}}" "$<CONFIG:${config}>")
 endforeach()
+# No compiler dependency file for the ASM source: rebuild it when the locked values change.
+set_property(SOURCE src/v9_avx512_kernel.S APPEND PROPERTY
+             OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/sgemm_tuned.h)
 
 find_package(Threads REQUIRED)
 add_library(sgemm STATIC src/registry.c src/ref_openblas.c src/workspace.c src/v9_avx512_kernel.S ${kernels})
