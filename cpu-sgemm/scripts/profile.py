@@ -10,7 +10,9 @@ is reported next to the metrics; user mode only (:u, perf_event_paranoid = 2).
 """
 import argparse
 import csv
+import json
 import math
+import re
 import statistics
 import subprocess
 import sys
@@ -39,6 +41,7 @@ GROUPS = {
 }
 PEAK = 32.0   # FP32 FLOP/cycle per Zen 4 core (2 x 256-bit FMA)
 SLOTS = 6     # dispatch slots per cycle
+WARMUP_CALLS = 1  # --warmup 1 --batch 1: one untimed call before the timed ones
 
 def pct(num, den):
     return 100 * num / den if den else math.nan
@@ -52,9 +55,8 @@ def pct(num, den):
 # need root and count the whole CCD.
 METRICS = [
     ("G1", "ipc", "IPC", "", lambda c: c["instructions"] / c["cycles"]),
-    ("G1", "flop_cyc", "FLOP/周期", "", lambda c: c["fp_ret_sse_avx_ops.all"] / c["cycles"]),
-    ("G1", "peak", "占峰值（32 FLOP/周期）", "%",
-     lambda c: 100 * c["fp_ret_sse_avx_ops.all"] / c["cycles"] / PEAK),
+    ("G1", "fpops_cyc", "FP 操作/周期（计数器，按执行的通道计）", "",
+     lambda c: c["fp_ret_sse_avx_ops.all"] / c["cycles"]),
     ("G2", "retiring", "退休", "% 槽", lambda c: 100 * c["ex_ret_ops"] / (SLOTS * c["cycles"])),
     ("G2", "bad_spec", "错误推测", "% 槽",
      lambda c: 100 * max(0, c["de_src_op_disp.all"] - c["ex_ret_ops"]) / (SLOTS * c["cycles"])),
@@ -138,21 +140,29 @@ def timed_seconds(raw):
     return sum(int(r["wall_ns"]) for r in rows) / 1e9
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("impl")
-    ap.add_argument("--label", default=None, help="name for the report (default: impl)")
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--core", default="2")
-    ap.add_argument("--sizes", default="512,1023,1024,2048")
-    ap.add_argument("--groups", default=",".join(GROUPS))
-    ap.add_argument("--bench-args",
-                    default="--blocks 1 --warmup 1 --batch 1 --reps 100000 --max-seconds 5")
-    a = ap.parse_args()
-    out = Path(a.out)
+def freq_khz(out, core):
+    """The core's locked frequency: from profile-meta.json, else env-start.txt, else sysfs."""
+    meta = out / "profile-meta.json"
+    if meta.exists():
+        return json.loads(meta.read_text())["freq_khz"]
+    policy = Path(f"/sys/devices/system/cpu/cpu{core}/cpufreq").resolve().name
+    env = out / "env-start.txt"
+    if env.exists():
+        for line in env.read_text().splitlines():
+            f = line.split()
+            if f and f[0] == policy:
+                return int(f[3])        # policy governor min max cur
+    return int(Path(f"/sys/devices/system/cpu/cpu{core}/cpufreq/scaling_max_freq").read_text())
+
+
+def measure(a, out, sizes, groups):
     (out / "perf").mkdir(parents=True, exist_ok=True)
-    sizes, groups = a.sizes.split(","), a.groups.split(",")
-    counts, coverage, params, bad = {}, {}, None, []
+    (out / "profile-meta.json").write_text(json.dumps(
+        {"impl": a.impl, "label": a.label, "core": a.core, "sizes": sizes, "groups": groups,
+         "bench_args": a.bench_args, "freq_khz": freq_khz(out, a.core)}, indent=1))
+    cov = csv.writer(open(out / "coverage.csv", "w", newline=""))
+    cov.writerow(["N", "group", "timed_s", "elapsed_s"])
+    bad = []
     for n in sizes:
         for g in groups:
             tag = f"N{n}-{g}"
@@ -173,15 +183,39 @@ def main():
             for ev in GROUPS[g]:
                 if ev not in c or c[ev][1] < 100.0:
                     bad.append(f"{tag} {ev}: {c.get(ev, ('missing', 0))}")
-            counts[(n, g)] = {ev: v for ev, (v, _) in c.items()}
-            coverage[(n, g)] = timed_seconds(f"{p}-raw.csv") / elapsed
+            timed = timed_seconds(f"{p}-raw.csv")
+            cov.writerow([n, g, f"{timed:.6f}", f"{elapsed:.6f}"])
             row = next(csv.DictReader(open(f"{p}.csv", newline="")))
-            params = row["params"]
-            log(f"{tag}: {float(row['gflops']):.2f} GFLOPS, coverage {coverage[(n, g)]:.1%}")
+            log(f"{tag}: {float(row['gflops']):.2f} GFLOPS, coverage {timed / elapsed:.1%}")
     if bad:
         sys.exit("counters not scheduled for the whole run (multiplexed or not counted):\n  " +
                  "\n  ".join(bad))
 
+
+def coverage_of(out):
+    """(N, group) -> timed share of the process, from coverage.csv or the run.log lines."""
+    if (out / "coverage.csv").exists():
+        return {(r["N"], r["group"]): float(r["timed_s"]) / float(r["elapsed_s"])
+                for r in csv.DictReader(open(out / "coverage.csv", newline=""))}
+    found = re.findall(r"N(\d+)-(G\d): [\d.]+ GFLOPS, coverage ([\d.]+)%", (out / "run.log").read_text())
+    return {(n, g): float(x) / 100 for n, g, x in found}
+
+
+def report(a, out, sizes, groups):
+    khz = freq_khz(out, a.core)
+    counts, params, extra = {}, None, {}
+    for n in sizes:
+        for g in groups:
+            counts[(n, g)] = {ev: v for ev, (v, _) in parse_perf(out / "perf" / f"N{n}-{g}.txt").items()}
+        if "G1" in groups:
+            p = out / "perf" / f"N{n}-G1"
+            row = next(csv.DictReader(open(f"{p}.csv", newline="")))
+            params = row["params"]
+            useful = float(row["gflops"]) * 1e9 / (khz * 1e3)      # FLOP per cycle at the locked clock
+            raw = list(csv.DictReader(open(f"{p}-raw.csv", newline="")))
+            calls = sum(int(r["K"]) for r in raw) + WARMUP_CALLS
+            fp = counts[(n, "G1")]["fp_ret_sse_avx_ops.all"]
+            extra[n] = (useful, 100 * useful / PEAK, 100 * 2 * int(n) ** 3 * calls / fp if fp else math.nan)
     rows = []
     for g, key, label, unit, fn in METRICS:
         if g not in groups:
@@ -193,17 +227,30 @@ def main():
             except (KeyError, ZeroDivisionError):
                 vals[n] = math.nan
         rows.append((g, key, label, unit, vals))
+        if key == "ipc" and extra:
+            rows += [
+                ("G1", "flop_cyc", "有效 FLOP/周期（计时：2N³ ÷ 中位耗时 ÷ 锁定频率）", "",
+                 {n: extra[n][0] for n in sizes}),
+                ("G1", "peak", "有效占峰值（32 FLOP/周期）", "%", {n: extra[n][1] for n in sizes}),
+            ]
+        if key == "fpops_cyc" and extra:
+            rows.append(("G1", "lane_use", "FP 通道利用率（有效 FLOP ÷ 计数的 FP 操作）", "%",
+                         {n: extra[n][2] for n in sizes}))
     with open(out / "metrics.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["group", "metric", "label", "unit"] + [f"N{n}" for n in sizes])
         for g, key, label, unit, vals in rows:
             w.writerow([g, key, label, unit] + [f"{vals[n]:.6g}" for n in sizes])
     label = a.label or a.impl
+    coverage = coverage_of(out)
     cov = {n: statistics.fmean(coverage[(n, g)] for g in groups) for n in sizes}
     md = [f"# 剖析：{label}（`{a.impl}`，`{params}`）\n",
-          f"CPU {a.core}，单线程，只计用户态；每组一次 `perf stat`，bench 参数 `{a.bench_args}`。",
+          f"CPU {a.core}，单线程，只计用户态；每组一次 `perf stat`，bench 参数 `{a.bench_args}`；"
+          f"锁定频率 {khz / 1e6:.3f} GHz。",
           "覆盖率 = 计时调用占整个进程的比例；其余是 1 次预热调用（同一内核）和分配、初始化，"
-          "后者也被计数。\n",
+          "后者也被计数。",
+          "FP 操作计数器按执行的通道计：只用了部分通道的向量指令（如 4 个通道只有 2 个有用）"
+          "也按全部通道计，所以有效 FLOP 以计时为准，通道利用率 = 两者之比。\n",
           "| 组 | 指标 | 单位 | " + " | ".join(f"N={n}" for n in sizes) + " |",
           "| :--- | :--- | :--- | " + " | ".join("---:" for _ in sizes) + " |"]
     for g, key, label_, unit, vals in rows:
@@ -216,6 +263,26 @@ def main():
     low = [n for n in sizes if cov[n] < 0.9]
     if low:
         log(f"coverage below 90 % at N={','.join(low)}: setup is a visible part of the counts")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("impl")
+    ap.add_argument("--label", default=None, help="name for the report (default: impl)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--core", default="2")
+    ap.add_argument("--sizes", default="512,1023,1024,2048")
+    ap.add_argument("--groups", default=",".join(GROUPS))
+    ap.add_argument("--bench-args",
+                    default=f"--blocks 1 --warmup {WARMUP_CALLS} --batch 1 --reps 100000 --max-seconds 5")
+    ap.add_argument("--report-only", action="store_true",
+                    help="rebuild summary.md and metrics.csv from the counts already in --out")
+    a = ap.parse_args()
+    out = Path(a.out)
+    sizes, groups = a.sizes.split(","), a.groups.split(",")
+    if not a.report_only:
+        measure(a, out, sizes, groups)
+    report(a, out, sizes, groups)
 
 
 if __name__ == "__main__":

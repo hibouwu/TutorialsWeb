@@ -100,7 +100,7 @@
 
 | 组 | 事件 | 得到的指标 |
 | :--- | :--- | :--- |
-| G1 吞吐 | `cycles`、`instructions`、`fp_ret_sse_avx_ops.all`（占两个计数器）、`ex_ret_ops` | IPC；FLOP/周期及占峰值（32 FLOP/周期）比例 |
+| G1 吞吐 | `cycles`、`instructions`、`fp_ret_sse_avx_ops.all`（占两个计数器）、`ex_ret_ops` | IPC；FP 操作/周期；有效 FLOP/周期及占峰值（32 FLOP/周期），由计时算出；FP 通道利用率 |
 | G2 顶层分解 | `cycles`、`de_src_op_disp.all`、`ex_ret_ops`、`de_no_dispatch_per_slot.no_ops_from_frontend`、`de_no_dispatch_per_slot.backend_stalls` | 退休、错误推测、前端受限、后端受限各占派发槽的比例（每周期 6 个槽） |
 | G3 后端细分 | `cycles`、`ex_no_retire.load_not_complete`、`ex_no_retire.not_complete`、`ex_ret_brn_misp`、`de_dis_dispatch_token_stalls1.store_queue_rsrc_stall` | 后端中访存所占比例（`load_not_complete / not_complete`）；分支误预测；存储队列满 |
 | G4 派发停顿 | `cycles`、`de_dis_dispatch_token_stalls2.retire_token_stall`、`de_dis_dispatch_token_stalls1.load_queue_rsrc_stall`、`…fp_sch_rsrc_stall`、`…fp_reg_file_rsrc_stall` | ROB 满、加载队列满、FP 调度器满、FP 寄存器堆满各占周期比例 |
@@ -109,6 +109,8 @@
 | G7 L2 | `l2_cache_req_stat.dc_access_in_l2`、`….dc_hit_in_l2`、`l2_pf_hit_l2.all`、`l2_pf_miss_l2_hit_l3.all`、`l2_pf_miss_l2_l3.all` | L2 命中率（L1d 请求，不含 L2 预取）；L2 预取命中 L2 的比例；L2 预取未命中 L2 时的 L3 命中率 |
 | G8 TLB 与 L1 预取 | `cycles`、`ls_l1_d_tlb_miss.all`、`ls_l1_d_tlb_miss.all_l2_miss`、`ls_hw_pf_dc_fills.all`、`ls_sw_pf_dc_fills.all` | L1、L2 DTLB 未命中（页表遍历）；硬件、软件预取填充 L1d（每千周期） |
 | G9 多核（需 root） | `amd_l3` 与 `amd_df` 非核心事件（L3 查找与命中、跨 CCD 流量、内存带宽） | 只在多核阶段使用；由你用 sudo 运行一个单独的采集脚本 |
+
+**FP 操作计数器按执行的通道计。** 只用了部分通道的向量指令也按全部通道计：v0 被 GCC 按 2 路向量化，128 位乘法的 4 个通道只有 2 个有用，计数器给出的 FP 操作是有效运算量的 1.5 倍。所以有效 FLOP/周期由计时算出（2N³ ÷ 中位耗时 ÷ 锁定频率），两者之比记为 FP 通道利用率。
 
 缓存指标的口径（2026-12-05 逐项实测确认）：
 
@@ -138,6 +140,7 @@ ROB 停顿是长延迟事件的症状而不是独立的优化对象：软件不�
 ```markdown
 ## 步骤 06：v5 → v6（软件预取）
 - 依据：v5 锁定配置 <参数>；剖析 results/<主机名>/profile/v5/<时间戳>/
+- 预测前已接触的数据：<写预测时已经见过的 v6 数据，没有则写"无">
 - 观察到的瓶颈：<引用具体数字，如"N=1024 加载队列满 5.4%，访存受限 xx%">
 - 下一步及理由：<为什么这项技术针对这个瓶颈>
 - 预测：<哪个指标降到多少以下；性能变化方向与量级>
