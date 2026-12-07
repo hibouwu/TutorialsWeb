@@ -1,10 +1,11 @@
 /*
  * Step v0 (registered as "naive"):
- *   Baseline triple-nested i-j-k loop for row-major FP32 SGEMM (C = A * B).
+ *   Baseline triple-nested i-j-k loop for row-major FP32 SGEMM (C = A * B),
+ *   compiled strictly scalar (-O3 -fno-tree-vectorize -fno-loop-unroll-and-jam -ffp-contract=fast).
  *
  * Characteristics:
  *   - Inner k-loop strides B by N elements per step, causing poor spatial locality
- *     and frequent L1d / dTLB misses on large matrices.
+ *     and frequent L1d / dTLB misses on large matrices, alongside a serial reduction chain.
  */
 #include "runtime.h"
 

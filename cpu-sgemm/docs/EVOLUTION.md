@@ -1,6 +1,6 @@
 # CPU SGEMM 技术演进文档
 
-本文档规定 `cpu-sgemm` 从朴素三重循环（`v0_naive`）到多线程 AVX-512 GotoBLAS/BLIS 实现（`v13_omp_params_tuned`）的完整 14 个版本的演进路线、硬件建模、实验契约与工程配套规范。
+本文档规定 `cpu-sgemm` 从朴素三重循环（`v0_naive`）到多线程 AVX-512 GotoBLAS/BLIS 实现（`v13_omp_params_tuned`）的完整 15 个版本（`v0`–`v13` 加 `v2b`）的演进路线、硬件建模、实验契约与工程配套规范。
 
 ---
 
@@ -16,9 +16,9 @@
 ### 1.2 演进与归因原则
 
 1. **版本承接关系**。单核主线从 `v0` 演进至 `v8`，随后分为两条路线：`v8 → v9` 比较手写汇编，`v8 → v10 → v11 → v12 → v13` 研究多核并行。`unroll` 与 `prefetch` 各自独立成步；BLIS 五参数 $(m_r, n_r, m_c, n_c, k_c)$ 作为强耦合整体联合调优，单独成步。
-2. **公开主线与内部受控对照结合**：工程上存在不可避免的隐式耦合（如 `-march=native` 下编译器对 `ikj` 自动生成 AVX-512、切换 ISA 时同时改变寄存器数量与尾块策略）。为此设置 14 个公开版本，而在关键跃迁节点（`v0->v1`、`v2->v3->v4`、`v4->v5->v6->v7`、`v7->v8`、`v8->v9`、`v8->v10->v11->v12->v13`）补充固定参数的内部对照测量，完成单项收益归因。
+2. **公开主线与内部受控对照结合**：工程上存在不可避免的隐式耦合（如 `-march=native` 下编译器对 `ikj` 自动生成 AVX-512、切换 ISA 时同时改变寄存器数量与尾块策略）。为此设置 15 个公开版本，而在关键跃迁节点（`v0->v1`、`v2->v3->v4`、`v4->v5->v6->v7`、`v7->v8`、`v8->v9`、`v8->v10->v11->v12->v13`）补充固定参数的内部对照测量，完成单项收益归因。
 3. **跨 $K$ 累加与边界契约显式化**：从 `v2` 引入 $K$ 维分块起，显式规定 `C` 的清零/首块写入与后续 $K$ 块累加语义，杜绝与 `verify` 的 `NaN` 预填冲突；尾块与对齐处理在 `v4`（64 B 打包）和 `v8`（AVX-512 `__mmask16`）中一次性写规范，不混入参数调优步骤。
-4. **实测决策而非预设胜负**：若 `v6`（预取）、`v8`（AVX-512）或 `v9`（手写汇编）在部分或全部尺寸上未带来正收益，仍保留该教学步骤，并按预先定义的汇总指标记录收益（例如在 `v6` 结束时即冻结预取策略，不在 `v7` 与五参数调优混改）。
+4. **实测决策而非预设胜负**：若 `v6`（预取）、`v8`（AVX-512）或 `v9`（手写汇编）在部分或全部尺寸上未带来正收益，仍保留该教学步骤，并按预先定义的汇总指标记录收益。（原先“在 `v6` 结束时冻结预取策略”的规定已废止：预取参数现由每个技术各自搜索，见 [EXPERIMENT_PLAN.md](EXPERIMENT_PLAN.md) §1。）
 
 ---
 
@@ -80,22 +80,25 @@
 
 ---
 
-## 3. 14 步演进总览表
+## 3. 演进总览表
+
+本表与 [EXPERIMENT_PLAN.md](EXPERIMENT_PLAN.md) §2 的版本表同步，两者不一致时以 EXPERIMENT_PLAN 为准。§4 的逐版本设计里仍有已被取代的旧设计，保留作设计记录，包括：`v1` 自然编译生成 ZMM、`v3` 直接承接 `v2`、`v4–v6` 搜形状、`v6` 后冻结预取、`v9` 替换 `v8` 任意胜出形状、`v13` 只重调参数。
 
 ### Phase 1：单核主线（`v0`–`v8`）与汇编对照（`v9`，单核绑核，对照单线程 OpenBLAS）
 
 | 版本 | 源文件 | 注册名 | 相对承接基线的唯一公开增量 | 内部归因对照（按需补充） |
 | :--- | :--- | :--- | :--- | :--- |
-| v0 | `src/v0_naive.c` | `naive` | 原始 `ijk` 三重循环（已有基线） | — |
-| v1 | `src/v1_ikj.c` | `ikj` | 自然编译下循环重排 `ijk -> ikj` | 相同别名契约 + 禁向量化纯访存序对照 |
-| v2 | `src/v2_blocked.c` | `blocked` | 加入单层 Cache 分块（固定 `BS`）+ 跨 `kk` 累加契约 | — |
-| v3 | `src/v3_avx2_8x8.c` | `avx2_8x8` | 分块内引入 AVX2+FMA `8x8` 寄存器微内核（无 packing） | — |
-| v4 | `src/v4_avx2_gotoblas_pack.c` | `avx2_gotoblas_pack` | GotoBLAS 5 层循环 + `MRxKC`/`KCxNR` 微面板打包 + 规范尾块 | 同 `MC/NC/KC` 五层未打包、仅打包 B 对照 |
-| v5 | `src/v5_avx2_unroll.c` | `avx2_unroll` | 微内核 `k` 方向 4x 循环展开 | 先核对 `v4` 汇编确认未已自动展开 |
-| v6 | `src/v6_avx2_prefetch.c` | `avx2_prefetch` | 加入软件预取并在本步结束时冻结预取策略 | 按流单点开关 + 多轮交错成对测量 |
-| v7 | `src/v7_avx2_params_tuned.c` | `avx2_params_tuned` | 联合调优 AVX2 五参数 $(m_r, n_r, m_c, n_c, k_c)$ | 多形状粗筛后精调，未调参尺寸复测 |
-| v8 | `src/v8_avx512_params_tuned.c` | `avx512_params_tuned` | 保持 `v7` 骨架，切换 AVX-512（`__mmask16` 尾块）并联合调优五参数 | 同配置（`6x16` 或 `4x16`）YMM vs ZMM 对照 |
-| v9 | `src/v9_avx512_asm.c` + `src/v9_avx512_kernel.S` | `avx512_asm` | 用手写 AVX-512 汇编替换 `v8` 选定形状的整块微内核 | 同核对比预打包微内核与完整 SGEMM |
+| v0 | `src/v0_naive.c` | `naive` | 原始 `ijk` 三重循环；`v0–v2` 统一纯标量编译（`-fno-tree-vectorize -fno-loop-unroll-and-jam -ffp-contract=fast`） | — |
+| v1 | `src/v1_ikj.c` | `ikj_scalar` | 循环换序 `ijk -> ikj`（同一纯标量开关） | — |
+| v2 | `src/v2_blocked.c` | `blocked_scalar` | 三层 Cache 分块 + 跨 `kk` 累加契约（同一纯标量开关），`SGEMM_V2_BS` 搜参 | — |
+| v2b | `src/v2b_blocked_autovec.c` | `blocked_autovec` | 与 `v2` 循环体相同，只放开 AVX2 自动向量化与 `unroll-and-jam`（`-mno-avx512f -ffp-contract=fast`），`SGEMM_V2B_BS` 单独搜参 | 单变量归因时补一个与 `v2` 共同的 `BS` |
+| v3 | `src/v3_avx2_8x8.c` | `avx2_8x8` | 手写 AVX2+FMA `8x8` 寄存器驻留微内核（无 packing，`8x8` 写死），`BS` 搜参 | — |
+| v4 | `src/v4_avx2_gotoblas_pack.c` | `avx2_gotoblas_pack` | GotoBLAS 5 层循环 + `MRxKC`/`KCxNR` 微面板打包 + 规范尾块（固定 `8x8`，无调度栅栏） | 同 `MC/NC/KC` 五层未打包、仅打包 B 对照 |
+| v5 | `src/v5_avx2_unroll.c` | `avx2_unroll` | 微内核 `k` 方向 4x 循环展开（固定 `8x8`，无调度栅栏） | 先核对 `v4` 汇编确认未已自动展开 |
+| v6 | `src/v6_avx2_prefetch.c` | `avx2_prefetch` | 加入软件预取（固定 `8x8`，无调度栅栏），预取参数与 `MC/NC/KC` 一起搜 | 分组消融：全关 / A 组 / B 组 / A+B / 全开 |
+| v7 | `src/v7_avx2_params_tuned.c` | `avx2_params_tuned` | 微内核形状扩展 + 五参数联调 + 调度栅栏 | 同一锁定配置下 `fence=0 vs fence=1` |
+| v8 | `src/v8_avx512_params_tuned.c` | `avx512_params_tuned` | 保持 `v7` 骨架，切换 AVX-512（`__mmask16` 尾块），重新搜形状、分块、预取与栅栏 | 同形状（`v7` 锁定形状，`nr ≠ 16` 时改用 `6x16`）YMM vs ZMM 对照 |
+| v9 | `src/v9_avx512_asm.c` + `src/v9_avx512_kernel.S` | `avx512_asm` | 用手写 AVX-512 汇编替换完整 `12x32` 微块（形状写死），搜分块与预取 | 同核对比预打包微内核与完整 SGEMM |
 
 ### Phase 2：多核主线（`v10`–`v13`，从 `v8` 开始并行化，对照多线程 OpenBLAS）
 
@@ -104,7 +107,7 @@
 | v10 | `src/v10_omp_ic.c` | `omp_ic` | 在 `v8` 上引入持久并行区 + `ic` 层静态 OpenMP 并行（每线程独立 `A/B` 切片） | — |
 | v11 | `src/v11_omp_shared_b.c` | `omp_shared_b` | 协同打包并共享 `packed_B` + 双向栅栏同步 | 可选补“单线程打一份 B 共享”对照 |
 | v12 | `src/v12_omp_ic_jr.c` | `omp_ic_jr` | `ic x jr` 连续列带二维并行划分（每任务私有 `A`） | 记录重复打包字节、任务数与等待开销 |
-| v13 | `src/v13_omp_params_tuned.c` | `omp_params_tuned` | 固定线程与绑核下重调 $(m_r, n_r, m_c, n_c, k_c)$ | 冻结参数做强扩展及 `8+0` vs `4+4` 对照 |
+| v13 | （新，替换现有 `src/v13_omp_params_tuned.c`） | 待定 | 按 CCD 分层并行：先按 `NR` 对齐将列域分给各 CCD，再于 CCD 内按 `(jc, pc)` 与 `(ic, jr)` 共享局部 B | 同参数 `8+0` vs `4+4` 对照 |
 
 ---
 
@@ -190,7 +193,7 @@
      | `4x16` | 8 | 4 广播 + 2 向量 | 6.40 | 1.60 | 每行双 YMM，对窄 $M$ 友好 |
      | `6x16` | 12 | 6 广播 + 2 向量 | 8.73 | 2.18 | 15–16 个活跃 YMM，须查反汇编无 spill |
 
-  2. **防过早淘汰的两阶段搜索**：不可仅用 `v4` 初始固定 `MC/NC/KC` 淘汰微内核。粗筛阶段须为每个候选 $(m_r, n_r)$ 配置少量各自满足第 2.3 节约束的 $(m_c, n_c, k_c)$，保留综合排名前列的候选进入精调；预先定义调优目标权重（例如 `N = 128..2048` 几何平均或目标尺度加权），调优完成后锁定五元组，并用未参与搜参的保留尺寸（含 `511/512/513`、`1023/1024/1025`）复测验证。
+  2. **防过早淘汰的两阶段搜索**：不可仅用 `v4` 初始固定 `MC/NC/KC` 淘汰微内核。粗筛阶段须为每个候选 $(m_r, n_r)$ 配置少量各自满足第 2.3 节约束的 $(m_c, n_c, k_c)$，保留综合排名前列的候选进入精调；预先定义调优目标权重（例如 `N = 128..2048` 几何平均或目标尺度加权），调优完成后锁定五元组，并用未参与搜参的留出尺寸 `{384, 511, 513, 768, 1023, 1025, 1536}` 复测验证（`512`、`1024` 参与搜参，不在留出集中；见 EXPERIMENT_PLAN §5）。
 
 ### `v8_avx512_params_tuned`（`avx512_params_tuned`）
 
@@ -293,7 +296,10 @@
 
 ### 5.3 微架构辅助验证（`perf stat`）
 
-在本机实测中，通用事件 `LLC-load-misses` 返回 `<not supported>`。因此采用本机已验证支持的事件集合，并使用**单实现、单尺寸的隔离微驱动**将计数窗口严格限定在重复的 SGEMM 调用内（避免 `perf stat ./bench` 混入分配、初始化、预热和 `checksum`；多事件复用不足时按需关闭 `nmi_watchdog`）：
+在本机实测中，通用事件 `LLC-load-misses` 返回 `<not supported>`。因此采用本机已验证支持的事件集合。现行做法见 `scripts/profile.py` 与 [EXPERIMENT_PLAN.md](EXPERIMENT_PLAN.md) §4：
+- `perf stat` 对整个 bench 进程计用户态事件（`:u`），分 G1–G8 组依次运行，每组的计数器不复用，运行比例须为 100%。
+- 计数不是严格的计时窗口内计数，其中混有预热、分配与初始化。汇总表逐尺寸报告计时调用占进程的覆盖率，绝对计数须按覆盖率解读。
+- 现行事件分组以 EXPERIMENT_PLAN §4.2 为准，下列事件是早期探查的记录。
 
 - **基础与 L1/L2/TLB 事件（已验证可用）**：
   `cycles`, `instructions`, `L1-dcache-loads`, `L1-dcache-load-misses`, `l2_cache_accesses_from_l1_dc_misses`, `l2_cache_misses_from_l1_dc_miss`, `dTLB-loads`, `dTLB-load-misses`

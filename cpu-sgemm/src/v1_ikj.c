@@ -1,10 +1,11 @@
 /*
- * Step v1 (registered as "ikj"):
- *   Single change from v0: reorder loops from i-j-k to i-k-j with restrict pointers.
+ * Step v1 (registered as "ikj_scalar"):
+ *   Single change from v0: reorder loops from i-j-k to i-k-j with restrict pointers,
+ *   compiled strictly scalar (-O3 -fno-tree-vectorize -fno-loop-unroll-and-jam -ffp-contract=fast).
  *
  * Motivation:
  *   - Innermost j-loop now streams contiguously across both B[k, j] and C[i, j],
- *     enabling hardware stream prefetching and compiler auto-vectorization.
+ *     enabling hardware stream prefetching and isolating pure spatial locality gains.
  */
 #include "runtime.h"
 #include <string.h>

@@ -12,8 +12,13 @@ file(GLOB kernels CONFIGURE_DEPENDS src/v[0-9]*.c)
 if(NOT ENABLE_OPENMP)
     list(FILTER kernels EXCLUDE REGEX "/v1[0-3]_")
 endif()
+file(GLOB scalar_kernels CONFIGURE_DEPENDS src/v[012]_*.c)
+set_source_files_properties(${scalar_kernels} PROPERTIES
+    COMPILE_OPTIONS "-fno-tree-vectorize;-fno-loop-unroll-and-jam;-ffp-contract=fast")
 file(GLOB avx2_kernels CONFIGURE_DEPENDS src/v[3-7]_*.c)
-set_source_files_properties(${avx2_kernels} PROPERTIES COMPILE_OPTIONS "-mno-avx512f")
+list(APPEND avx2_kernels src/v2b_blocked_autovec.c)
+set_source_files_properties(${avx2_kernels} PROPERTIES
+    COMPILE_OPTIONS "-mno-avx512f;-ffp-contract=fast")
 
 # The v9 prefetch overrides given in the C flags (search.sh) also configure the
 # preprocessed ASM tile, which reads the same macros and src/sgemm_tuned.h.

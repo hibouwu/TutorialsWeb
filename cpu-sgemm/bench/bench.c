@@ -1288,6 +1288,7 @@ int main(int argc, char **argv) {
     }
 
     int *batch_of = allocate(nsizes * (size_t)cands * sizeof(int));
+    struct inputs *layout = allocate(nsizes * sizeof(*layout));  /* page offsets per size */
     uint64_t rng = o.seed;
     FILE *raw = o.raw_path ? open_csv(o.raw_path, raw_header) : NULL;
     FILE *csv = o.csv_path ? open_csv(o.csv_path, summary_header) : NULL;
@@ -1314,7 +1315,11 @@ int main(int argc, char **argv) {
 
     for (size_t si = 0; si < nsizes; ++si) {
         int n = sizes[si];
-        struct inputs m = make_inputs(n);
+        struct inputs m = make_inputs(n);  /* terminates if the layout contract fails */
+        layout[si] = m;
+        printf("layout N=%d A%%4096=%u B%%4096=%u C%%4096=%u %s\n", n, m.page_offset[0],
+               m.page_offset[1], m.page_offset[2],
+               m.layout_checked ? "(checked: +64 B)" : "(below 128 KiB: not checked)");
         int *k = &batch_of[si * (size_t)cands];
         choose_batches(&o, cand, cands, m, n, k);
 
@@ -1558,6 +1563,14 @@ int main(int argc, char **argv) {
                 fprintf(f, ", \"K\": %d}", batch_of[i * (size_t)cands + (size_t)j]);
             }
         }
+        fprintf(f, "],\n  \"layout_contract\": {\"mmap_threshold\": %d, \"page_offset\": %d},"
+                   "\n  \"layout\": [", INPUT_MMAP_THRESHOLD, INPUT_PAGE_OFFSET);
+        for (size_t i = 0; i < nsizes; ++i) {
+            fprintf(f, "%s\n    {\"N\": %d, \"a_mod4096\": %u, \"b_mod4096\": %u, "
+                       "\"c_mod4096\": %u, \"checked\": %s}", i ? "," : "", sizes[i],
+                    layout[i].page_offset[0], layout[i].page_offset[1], layout[i].page_offset[2],
+                    layout[i].layout_checked ? "true" : "false");
+        }
         fprintf(f, "],\n  \"candidates\": [");
         for (int i = 0; i < cands; ++i) {
             fprintf(f, "%s\n    {\"label\": ", i ? "," : "");
@@ -1633,6 +1646,7 @@ int main(int argc, char **argv) {
     free_candidates(cand, cands);
     free(slot_samples);
     free(batch_of);
+    free(layout);
     free(sizes);
     free(affinity);
     free_placement(start_place);

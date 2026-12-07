@@ -7,8 +7,9 @@
  */
 #define TUTORIAL_KERNELS(X) \
     X("naive", naive_sgemm, no_params) \
-    X("ikj", ikj_sgemm, no_params) \
-    X("blocked", blocked_sgemm, sgemm_v2_params) \
+    X("ikj_scalar", ikj_sgemm, no_params) \
+    X("blocked_scalar", blocked_sgemm, sgemm_v2_params) \
+    X("blocked_autovec", blocked_autovec_sgemm, sgemm_v2b_params) \
     X("avx2_8x8", avx2_8x8_sgemm, sgemm_v3_params) \
     X("avx2_gotoblas_pack", avx2_gotoblas_pack_sgemm, sgemm_v4_params) \
     X("avx2_unroll", avx2_unroll_sgemm, sgemm_v5_params) \
@@ -40,8 +41,8 @@ TUTORIAL_KERNELS(DECLARE)
 PARALLEL_KERNELS(DECLARE)
 REFERENCE(DECLARE)
 
-extern const char sgemm_v2_params[], sgemm_v3_params[], sgemm_v4_params[], sgemm_v5_params[],
-    sgemm_v6_params[], sgemm_v7_params[], sgemm_v8_params[], sgemm_v9_params[];
+extern const char sgemm_v2_params[], sgemm_v2b_params[], sgemm_v3_params[], sgemm_v4_params[],
+    sgemm_v5_params[], sgemm_v6_params[], sgemm_v7_params[], sgemm_v8_params[], sgemm_v9_params[];
 #ifdef USE_OPENMP
 extern const char sgemm_v10_params[], sgemm_v11_params[], sgemm_v12_params[], sgemm_v13_params[];
 #endif

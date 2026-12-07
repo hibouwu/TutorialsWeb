@@ -14,8 +14,8 @@ T=${1:-}
 case $T in
     openblas) impl=openblas ;;
     v1[0-3]) echo "profile.sh: multi-core profiling is not written yet (EXPERIMENT_PLAN §4.2 G6)" >&2; exit 2 ;;
-    v[0-9]) impl=${IMPL[$T]} ;;
-    *) echo "usage: experiments/profile.sh vK|openblas   (K = 0..9)" >&2; exit 2 ;;
+    v2b|v[0-9]) impl=${IMPL[$T]} ;;
+    *) echo "usage: experiments/profile.sh vK|openblas   (K = 0..9 or 2b)" >&2; exit 2 ;;
 esac
 CORE=${CORE:-2}
 QUICK=${QUICK:-0}

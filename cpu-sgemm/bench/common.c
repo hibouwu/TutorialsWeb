@@ -1,6 +1,7 @@
 #include "common.h"
 #include <errno.h>
 #include <limits.h>
+#include <malloc.h>
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,6 +27,21 @@ void die(const char *message) {
 }
 
 void *allocate(size_t bytes) {
+    /* A fixed mmap threshold (setting it turns off glibc's dynamic threshold), so that buffers
+     * of 128 KiB or more are normally served by a fresh mmap and start 64 B into a page.
+     * glibc does not promise this under every allocation history (a free heap chunk can still
+     * serve a large request), so make_inputs() checks the offsets of A, B and C instead of
+     * assuming them. With the dynamic threshold, freeing the N=2048 matrices raised it to
+     * 16 MiB and the smaller sizes that followed came from the heap, with B and C 64 B apart
+     * modulo 4 KiB: v1 and v2 ran up to 38% slower at N=512 and 1024 in processes that ran
+     * the sizes in reverse order (METHODOLOGY §4.3). */
+    static int threshold_fixed;
+    if (!threshold_fixed) {
+        if (!mallopt(M_MMAP_THRESHOLD, INPUT_MMAP_THRESHOLD)) {
+            die("mallopt(M_MMAP_THRESHOLD) failed");
+        }
+        threshold_fixed = 1;
+    }
     void *p = NULL;
     if (posix_memalign(&p, 64, bytes)) {
         die("out of memory");
@@ -54,8 +70,23 @@ struct inputs make_inputs(int n) {
         .a = allocate(bytes),
         .b = allocate(bytes),
         .c = allocate(bytes),
-        .count = count
+        .count = count,
+        .layout_checked = bytes >= INPUT_MMAP_THRESHOLD
     };
+    const float *p[3] = {m.a, m.b, m.c};
+    for (int i = 0; i < 3; ++i) {
+        m.page_offset[i] = (unsigned)((uintptr_t)p[i] % 4096u);
+    }
+    if (m.layout_checked && (m.page_offset[0] != INPUT_PAGE_OFFSET ||
+                             m.page_offset[1] != INPUT_PAGE_OFFSET ||
+                             m.page_offset[2] != INPUT_PAGE_OFFSET)) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "layout contract violated at N=%d: A/B/C mod 4096 = %u/%u/%u, "
+                 "expected %d for every matrix of >= %d bytes (METHODOLOGY 4.3)", n,
+                 m.page_offset[0], m.page_offset[1], m.page_offset[2], INPUT_PAGE_OFFSET,
+                 INPUT_MMAP_THRESHOLD);
+        die(msg);
+    }
     fill_inputs(m.a, m.b, count);
     memset(m.c, 0, bytes);
     return m;

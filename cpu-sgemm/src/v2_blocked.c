@@ -1,10 +1,12 @@
 /*
- * Step v2 (registered as "blocked"):
- *   Single change from v1: add 3D cache tiling (ii, kk, jj) of block edge SGEMM_V2_BS.
+ * Step v2 (registered as "blocked_scalar"):
+ *   Single change from v1: add 3D cache tiling (ii, kk, jj) of block edge SGEMM_V2_BS,
+ *   compiled strictly scalar (-O3 -fno-tree-vectorize -fno-loop-unroll-and-jam -ffp-contract=fast).
  *
  * Motivation:
- *   - Keeps active A, B, and C sub-blocks resident in L1/L2 cache when N exceeds
- *     cache capacity, preventing memory bandwidth collapse on large matrices.
+ *   - Isolates cache tiling of the A, B and C sub-blocks in scalar execution (without compiler
+ *     auto-vectorization or unroll-and-jam); C is still loaded and stored once per k step.
+ *     Its block edge is searched on its own (experiments/search.sh v2).
  *   - Cross-K contract: C is zero-initialized once on entry so all kk blocks
  *     accumulate cleanly via `+=` without reading initial NaN entries.
  */

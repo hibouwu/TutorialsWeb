@@ -6,12 +6,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/*
+ * Layout contract of the benchmark matrices (METHODOLOGY §4.3): glibc's mmap threshold is
+ * fixed at INPUT_MMAP_THRESHOLD, and make_inputs() checks that every matrix of at least that
+ * many bytes starts INPUT_PAGE_OFFSET bytes into a 4 KiB page (where a fresh mmap puts it).
+ */
+#define INPUT_MMAP_THRESHOLD (128 * 1024)
+#define INPUT_PAGE_OFFSET 64
+
 /* Allocated square input/output matrices of size N x N (`count = N * N`). */
 struct inputs {
     float *a;
     float *b;
     float *c;
     size_t count;
+    unsigned page_offset[3];  /* A, B, C address mod 4096 */
+    bool layout_checked;      /* bytes >= INPUT_MMAP_THRESHOLD: the offsets were checked */
 };
 
 /* One active worker of the measured thread team, sampled inside a parallel region. */
@@ -48,7 +58,9 @@ struct placement {
 /* Print diagnostic message and terminate with EXIT_FAILURE. */
 void die(const char *message);
 
-/* Allocate 64-byte aligned inputs filled with deterministic pseudo-random floats in [-1, 1). */
+/* Allocate 64-byte aligned inputs filled with deterministic pseudo-random floats in [-1, 1),
+ * record each matrix's address mod 4096, and terminate if a matrix of INPUT_MMAP_THRESHOLD
+ * bytes or more does not start INPUT_PAGE_OFFSET bytes into its page (layout contract). */
 struct inputs make_inputs(int n);
 
 /* Fill existing buffers `a` and `b` of length `count` using fixed seed 42. */

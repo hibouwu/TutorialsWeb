@@ -13,7 +13,8 @@ source scripts/preflight.sh
 
 # Version -> registered implementation name (src/registry.c).
 declare -gA IMPL=(
-    [v0]=naive [v1]=ikj [v2]=blocked [v3]=avx2_8x8 [v4]=avx2_gotoblas_pack [v5]=avx2_unroll
+    [v0]=naive [v1]=ikj_scalar [v2]=blocked_scalar [v2b]=blocked_autovec
+    [v3]=avx2_8x8 [v4]=avx2_gotoblas_pack [v5]=avx2_unroll
     [v6]=avx2_prefetch [v7]=avx2_params_tuned [v8]=avx512_params_tuned [v9]=avx512_asm
     [v10]=omp_ic [v11]=omp_shared_b [v12]=omp_ic_jr [v13]=omp_params_tuned
 )
@@ -121,11 +122,22 @@ exp_build() {
 exp_require_locked() {  # versions with parameters must have a section in src/sgemm_tuned.h
     local v
     local -a missing=()
-    for v; do
+    for v; do  # v2 and v2b are locked separately (SGEMM_V2_BS, SGEMM_V2B_BS)
         case $v in v0 | v1) continue ;; esac
-        grep -q "^/\* BEGIN $v:" src/sgemm_tuned.h || missing+=("$v")
+        # The section must name the version's current implementation: an archived lock such as
+        # "BEGIN v2: blocked" is not a lock of blocked_scalar, and it would still be compiled in.
+        if grep -q "^/\* BEGIN $v: ${IMPL[$v]};" src/sgemm_tuned.h; then
+            # Fields, values and shape (scripts/search.py locked_values) for searched versions.
+            if [[ $v =~ ^v([2-9]|2b)$ ]]; then python3 scripts/tuned_flags.py "$v" > /dev/null || exit 1; fi
+        elif grep -q "^/\* BEGIN $v:" src/sgemm_tuned.h; then
+            echo "src/sgemm_tuned.h: the $v section is not for ${IMPL[$v]}; remove it or search $v again" >&2
+            exit 1
+        else
+            missing+=("$v")
+        fi
     done
     (( ${#missing[@]} )) || return 0
+    missing=($(printf '%s\n' "${missing[@]}" | sort -u))
     echo "parameters not locked yet: ${missing[*]} (run experiments/search.sh for each first)" >&2
     if [[ ${ALLOW_DEFAULTS:-0} == 1 ]]; then
         echo "ALLOW_DEFAULTS=1: using the source defaults; this is not a formal result" >&2
@@ -150,7 +162,8 @@ EOF
 # ---- Tier 2 paired comparison (METHODOLOGY §5.1, §5.3; the two-stage procedure of exp06) -----
 # Settings: CPUS, THREADS, SIZES, CONFIDENCE, R0 (starting processes), MAX_SESSIONS, BLOCKS
 # (ABBA/BAAB blocks per process), BATCH (auto: process 1 calibrates and its K is frozen for the
-# rest of the comparison; or a frozen N:K table), THRESHOLD, PLAN_GAIN (optional), DIAG (1: add a
+# rest of the comparison; or a frozen N:K table), THRESHOLD, PLAN_GAIN (optional), COMPARISONS
+# (optional Bonferroni M, given to tier2_ci.py for the plan and the intervals), DIAG (1: add a
 # K=1 PMU-off stream for the §5.2 distribution diagnosis), DIAG_REPS, BENCH_EXTRA (extra bench
 # options, e.g. a shorter --reps in a smoke test), BENCH (default build/bench), PLAN (1; 0: run
 # only the R0 processes, for a contour such as an internal control).
@@ -165,6 +178,8 @@ paired_compare() {
     mkdir -p "$_pc_dir"
     local -a ci=(--base "$base" --new "$new" --confidence "$CONFIDENCE" --threshold "$THRESHOLD")
     [[ -n ${PLAN_GAIN:-} ]] && ci+=(--plan-gain "$PLAN_GAIN")
+    # Bonferroni M: in the shared array, so the blind plan and the final intervals use the same M.
+    [[ -n ${COMPARISONS:-} ]] && ci+=(--comparisons "$COMPARISONS")
     log "$tag: $base vs $new, sizes $SIZES, $R0 starting processes (cap $MAX_SESSIONS)"
     for ((s = 1; s <= R0; ++s)); do _paired_process "$s"; done
     target=$R0

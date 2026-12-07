@@ -1,13 +1,13 @@
 /*
  * Step v7 (registered as "avx2_params_tuned"):
- *   Single change from v6: jointly update the 5 BLIS parameters (MR, NR, MC, NC, KC)
- *   for single-core Zen 4 AVX2 (modeled initial set: 6x16 / 144x480x256).
+ *   Shape expansion from v6's 8x8 baseline + joint 5-parameter tuning (MR, NR, MC, NC, KC)
+ *   + prefetch + SGEMM_V7_SCHEDULE_FENCE for single-core Zen 4 AVX2 (default: 6x16 / 144x480x256).
  *
  * Motivation:
  *   - Upgrading from 8x8 to 6x16 increases register arithmetic intensity (8.00 -> 8.73 FLOP/elem)
  *     and halves L1d B-loads per broadcast A element (12 accumulator + 2 B + 1 A = 15 YMMs).
- *   - Uses SGEMM_V7_SCHEDULE_FENCE between rows so GCC keeps broadcasts local without spilling.
- *   - Compiled with -mno-avx512f to strictly isolate AVX2 execution.
+ *   - SGEMM_V7_SCHEDULE_FENCE keeps broadcasts local per row so GCC avoids spilling any active YMMs.
+ *   - Compiled with -mno-avx512f -ffp-contract=fast to strictly isolate AVX2 execution.
  */
 #include "runtime.h"
 #include <immintrin.h>

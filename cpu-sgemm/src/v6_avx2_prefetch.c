@@ -160,9 +160,6 @@ static inline __attribute__((always_inline)) void outer_product(
         for (int g = 0; g < GROUPS; ++g) {
             acc[r][g] = _mm256_fmadd_ps(av, bv[g], acc[r][g]);
         }
-#if GROUPS == 2
-        __asm__ volatile ("" : "+v"(acc[r][0]), "+v"(acc[r][1]) : : "memory");
-#endif
     }
 }
 
