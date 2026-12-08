@@ -24,7 +24,7 @@ else
     SIZES=${SIZES:-64,128,256,511,512,513,1023,1024,1025,2048}; PROCESSES=${PROCESSES:-2}
     BLOCKS=${BLOCKS:-4}; MAX_SECONDS=${MAX_SECONDS:-10}
 fi
-IMPLS=${IMPLS:-naive,ikj_scalar,blocked_scalar,blocked_autovec,avx2_8x8,avx2_gotoblas_pack,openblas}
+IMPLS=${IMPLS:-naive,ikj_scalar,blocked_scalar,blocked_autovec,avx2_8x8,avx2_gotoblas_pack,openblas_avx2,openblas}
 EXP_VARS=(CORE SIZES PROCESSES BLOCKS MAX_SECONDS IMPLS QUICK ALLOW_DEFAULTS)
 
 # Map selected implementation names back to their parameter versions so partial runs
@@ -35,7 +35,7 @@ for v in "${!IMPL[@]}"; do VER_OF[${IMPL[$v]}]=$v; done
 required=()
 IFS=, read -ra impl_list <<< "$IMPLS"
 for name in "${impl_list[@]}"; do
-    [[ $name == openblas ]] && continue
+    [[ $name == openblas || $name == openblas_avx2 ]] && continue
     v=${VER_OF[$name]:-}
     [[ -n $v ]] || { echo "curve_1t: unknown implementation '$name'" >&2; exit 2; }
     required+=("$v")
@@ -62,11 +62,11 @@ done
 
 main_impls=()
 for name in "${impl_list[@]}"; do
-    [[ $name == openblas ]] || main_impls+=("$name")
+    [[ $name == openblas || $name == openblas_avx2 ]] || main_impls+=("$name")
 done
 main_csv=$(IFS=,; echo "${main_impls[*]}")
 report_args=("$OUT/summary.csv" --order "$IMPLS" -o "$OUT/curve.md")
-[[ -n $main_csv && $main_csv != "$IMPLS" ]] && report_args+=(--main "$main_csv")
+(( ${#main_impls[@]} >= 2 )) && [[ $main_csv != "$IMPLS" ]] && report_args+=(--main "$main_csv")
 
 python3 scripts/curve_report.py "${report_args[@]}"
 python3 scripts/plot.py "$OUT/summary.csv" -o "$OUT/curve.svg"

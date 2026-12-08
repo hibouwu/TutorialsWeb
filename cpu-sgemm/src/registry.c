@@ -28,6 +28,12 @@
 #define PARALLEL_KERNELS(X)
 #endif
 
+#if defined(USE_OPENBLAS) && defined(USE_OPENBLAS_AVX2)
+#define REFERENCE_AVX2(X) X("openblas_avx2", openblas_avx2_sgemm, no_params)
+#else
+#define REFERENCE_AVX2(X)
+#endif
+
 #ifdef USE_OPENBLAS
 #define REFERENCE(X) X("openblas", openblas_sgemm, no_params)
 #else
@@ -39,6 +45,7 @@ static const char no_params[] = "-";
 #define DECLARE(name, fn, params) void fn(int, const float *, const float *, float *);
 TUTORIAL_KERNELS(DECLARE)
 PARALLEL_KERNELS(DECLARE)
+REFERENCE_AVX2(DECLARE)
 REFERENCE(DECLARE)
 
 extern const char sgemm_v2_params[], sgemm_v2b_params[], sgemm_v3_params[], sgemm_v4_params[],
@@ -51,6 +58,7 @@ extern const char sgemm_v10_params[], sgemm_v11_params[], sgemm_v12_params[], sg
 const struct sgemm_impl sgemm_registry[] = {
     TUTORIAL_KERNELS(ENTRY)
     PARALLEL_KERNELS(ENTRY)
+    REFERENCE_AVX2(ENTRY)
     REFERENCE(ENTRY)
 };
 const size_t sgemm_count = sizeof(sgemm_registry) / sizeof(sgemm_registry[0]);
@@ -60,6 +68,7 @@ const size_t sgemm_count = sizeof(sgemm_registry) / sizeof(sgemm_registry[0]);
 static const char *const impl_params[] = {
     TUTORIAL_KERNELS(PARAMS)
     PARALLEL_KERNELS(PARAMS)
+    REFERENCE_AVX2(PARAMS)
     REFERENCE(PARAMS)
 };
 

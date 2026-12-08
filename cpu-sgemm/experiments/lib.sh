@@ -202,10 +202,17 @@ paired_compare() {
         log "$tag: extending from $R0 to $target processes"
     fi
     for ((s = R0 + 1; s <= target; ++s)); do _paired_process "$s"; done
+    rc=0
     python3 scripts/tier2_ci.py "$_pc_dir/raw.csv" --meta "${_pc_metas[@]}" "${ci[@]}" \
         --csv "$_pc_dir/ci.csv" > "$_pc_dir/ci.txt" 2>&1 || rc=$?
     cat "$_pc_dir/ci.txt"
-    (( rc == 0 )) || echo "warning: $tag: tier2_ci.py exit $rc (see $_pc_dir/ci.txt)" >&2
+    if (( rc != 0 )); then
+        if [[ ${PLAN:-1} == 0 ]]; then
+            echo "warning: $tag (contour, PLAN=0): tier2_ci.py exit $rc (see $_pc_dir/ci.txt); continuing" >&2
+        else
+            echo "error: $tag: tier2_ci.py exit $rc (see $_pc_dir/ci.txt)" >&2
+        fi
+    fi
     if [[ ${DIAG:-1} == 1 ]]; then
         log "$tag: K=1 PMU-off diagnosis stream ($DIAG_REPS reps)"
         taskset -c "$CPUS" "${BENCH:-build/bench}" --impl "$_pc_impls" --design abba --blocks 1 \
@@ -213,6 +220,7 @@ paired_compare() {
             --session "$_pc_session-k1" --raw "$_pc_dir/k1-raw.csv" --meta "$_pc_dir/k1-meta.json" \
             > "$_pc_dir/k1.txt"
     fi
+    (( rc == 0 || ${PLAN:-1} == 0 )) || return "$rc"
 }
 
 _paired_process() {

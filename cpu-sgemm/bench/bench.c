@@ -1595,6 +1595,8 @@ int main(int argc, char **argv) {
         }
         fprintf(f, "},\n  \"openblas_config\": ");
         json_str(f, sgemm_openblas_config());
+        fprintf(f, ",\n  \"openblas_avx2_config\": ");
+        json_str(f, sgemm_openblas_avx2_config());
         fprintf(f, ",\n  \"openblas_parallel_mode\": %d,\n  \"compiler\": ",
                 sgemm_openblas_parallel_mode());
         json_str(f, "GCC " __VERSION__);

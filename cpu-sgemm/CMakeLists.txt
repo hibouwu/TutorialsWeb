@@ -83,6 +83,31 @@ if(USE_OPENBLAS)
     target_link_libraries(sgemm PUBLIC ${blas})
     target_compile_definitions(sgemm PRIVATE USE_OPENBLAS)
     message(STATUS "OpenBLAS: ${blas}")
+
+    find_library(SGEMM_LIBRARY_openblas NAMES openblas)
+    if(SGEMM_LIBRARY_openblas)
+        set(CMAKE_REQUIRED_INCLUDES ${OPENBLAS_CBLAS_DIR})
+        set(CMAKE_REQUIRED_LIBRARIES ${SGEMM_LIBRARY_openblas})
+        check_c_source_runs("#include <cblas.h>
+            #include <string.h>
+            int main(void) {
+                const char *cfg = openblas_get_config();
+                return sizeof(blasint) != 4 || openblas_get_parallel() != 0 ||
+                       strstr(cfg, \"USE64BITINT\") != 0 ||
+                       strstr(cfg, \"DYNAMIC_ARCH\") == 0;
+            }" SGEMM_SERIAL_DYN_LP64_openblas)
+        if(SGEMM_SERIAL_DYN_LP64_openblas)
+            target_link_libraries(sgemm PRIVATE ${CMAKE_DL_LIBS})
+            target_compile_definitions(sgemm PRIVATE
+                USE_OPENBLAS_AVX2
+                SGEMM_OPENBLAS_AVX2_LIB="${SGEMM_LIBRARY_openblas}")
+            message(STATUS "OpenBLAS AVX2 (serial dlmopen): ${SGEMM_LIBRARY_openblas}")
+        else()
+            message(WARNING "Serial DYNAMIC_ARCH LP64 libopenblas not usable; openblas_avx2 disabled.")
+        endif()
+    else()
+        message(WARNING "Serial libopenblas not found; openblas_avx2 disabled.")
+    endif()
 endif()
 foreach(program bench verify)
     add_executable(${program} bench/${program}.c)

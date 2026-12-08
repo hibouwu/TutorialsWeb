@@ -2,11 +2,13 @@
 """Per-technique parameter search (docs/EXPERIMENT_PLAN.md §3); run through experiments/search.sh.
 
 Stages (a stage is skipped when the version has nothing for it):
-  A  shape screening: every candidate shape with 2-3 blockings that meet the EVOLUTION §2.3
-     constraints, plus the source default (and the locked values, if any)
-  B  blocking refinement (v2/v2b/v3: the BS grid instead): hill climbing in batches of one grid
-     step up and down in mc, nc and kc (plus diagonal (mc, kc) steps) around the current best
-     of each kept shape, which is re-measured in the same batch as its anchor; at most 4 batches
+  A  shape screening: every candidate shape with 5 blockings (6 for 8x32) from the L1d
+     set-associativity and L1 DTLB model (stage_a_blockings), plus the source default, the
+     locked values (if any) and the previous version's locked values (PREV_VERSION)
+  B  blocking refinement (v2/v2b/v3: the BS grid instead): hill climbing in batches of mc +-25 %,
+     one and two grid steps up and down in nc and kc, and diagonal (mc, kc) steps around the
+     current best of each kept shape, which is re-measured in the same batch as its anchor; at
+     most 4 batches
   C  prefetch distances and switches, one at a time from c0, the best end point of the climb
      in its final batch; c0 itself and the all-off prefetch point are re-measured in the same
      batch, so every switch is judged against c0 measured alongside it
@@ -33,9 +35,11 @@ import sys
 import time
 from pathlib import Path
 
-L1, L2 = 32 * 1024, 1024 * 1024
-KC_GRID = [64, 96, 128, 160, 192, 256, 320, 384, 512, 768]
-NC_GRID = [256, 512, 1024, 2048]
+L1 = 32 * 1024
+L1_WAYS = 8          # 32 KiB 8-way L1d: one way = 64 sets x 64 B = 4 KiB
+DTLB_AC_PAGES = 54   # A_c budget: 0.75 of the 72-entry 4K L1 DTLB (ppn-blas BlockedSizeCherche §4.2)
+KC_GRID = [64, 96, 128, 160, 192, 224, 256, 288, 320, 384, 448, 512, 640, 768, 1024]
+NC_GRID = [256, 384, 480, 512, 640, 768, 1024, 1536, 2048]   # multiples of 32: any nr in {8, 16, 32}
 # v2, v2b and v3, each searched on its own. Up to the largest search size: BS=2048 is no blocking
 # at any search size (the unblocked loop order with the block bounds known at compile time), so
 # the grid always has both ends.
@@ -50,7 +54,7 @@ MACRO = {"bs": "BS", "mr": "MR", "nr": "NR", "mc": "MC", "nc": "NC", "kc": "KC",
          "pfa": "PREFETCH_A_LINES", "pfb": "PREFETCH_B_LINES", "pka": "PACK_A_LINES",
          "pkb": "PACK_B_ROWS", "pfc": "PREFETCH_C", "fence": "SCHEDULE_FENCE"}
 SHORT = {m: s for s, m in MACRO.items()}
-PREV_VERSION = {"v5": "v4", "v6": "v5", "v7": "v6"}
+PREV_VERSION = {"v5": "v4", "v6": "v5", "v7": "v6", "v9": "v8"}  # v9 takes only a 12x32 v8 lock
 
 # version: implementation, source file, vector lanes (0: BS kernel), shapes, searched switches.
 # v4-v6 stay at 8x8 (Scheme B) without schedule fence; v7 introduces shape expansion + fence.
@@ -204,17 +208,44 @@ def valid(c, lanes):
 
 
 def stage_a_blockings(mr, nr):
-    """4 (mc, nc, kc) per shape, a 2x2 design. kc at both ends of the L1d band: B micro-panel
-    kc*nr*4 B at 0.375-0.75 of L1d (EVOLUTION §2.3 lets nr=32 go down to kc=96), kc <= 512.
-    mc so that the A block mc*kc*4 B fills 0.1 or 0.4 of L2: the defaults from earlier tuning
-    sit near 0.1, below EVOLUTION's 0.25-0.6, so both ends are tried. nc=512."""
-    kcs = [kc for kc in KC_GRID if 0.375 * L1 <= kc * nr * 4 <= 0.75 * L1 and kc <= 512]
-    return [(round_to(alpha * L2 / 4 / kc, mr), 512, kc)
-            for kc in sorted({kcs[0], kcs[-1]}) for alpha in (0.1, 0.4)]
+    """5 (mc, nc, kc) per shape (6 for 8x32): 2x2 L1d/L1-DTLB seeds plus a large-KC/NC seed.
+    Analytical 2x2 from ppn-blas (BlockedSizeCherche.md §4-§5, GotoBLASAVX512.md §3.3-§3.4):
+    - kc: (1) BLIS centre with 1 way reserved for C_r and c_ar ways for A_r; (2) largest grid kc
+      satisfying total-capacity coarse filter A_r+B_r <= 7 ways and B_r <= 6 ways. Clamped to (2);
+      if they coincide, take the next lower grid kc so both probes are distinct.
+    - mc (rounded down to a multiple of mr; empirical bounds 48..192 rows): (1) |A_c| <= 96 KiB
+      with max(3 mr, 48) to max(3 mr, 64) rows; (2) |A_c| <= 54 nominal 4K pages (216 KiB), at most
+      max(8 mr, 192) rows and >= lo + 2 mr. nc: 768 below kc=192, else 512.
+    - Plus (round_to(128, mr), 2048, 768) so 4 Stage B batches reach high KC/NC square regimes,
+      and (32, 512, 160) for 8x32 (ppn-blas single-thread AVX-512 reference)."""
+    way = L1 // L1_WAYS
+    c_ar = max(1, int((L1_WAYS - 1) // (1 + nr / mr)))
+    centre = min(KC_GRID, key=lambda k: abs(k - c_ar * way / (4 * mr)))
+    feas = [kc for kc in KC_GRID
+            if (mr + nr) * kc * 4 <= (L1_WAYS - 1) * way and kc * nr * 4 <= (L1_WAYS - 2) * way]
+    if len(feas) < 2:
+        raise ValueError(f"need >= 2 L1d-feasible kc points for {mr}x{nr}, got {feas}")
+    cap = feas[-1]
+    centre = min(centre, cap)
+    if centre == cap:
+        centre = KC_GRID[KC_GRID.index(cap) - 1]
+    out = []
+    for kc in sorted({centre, cap}):
+        rows_min = -(-max(3 * mr, 48) // mr) * mr                    # rounded up
+        lo = max(round_to(min(max(3 * mr, 64), 96 * 1024 / (4 * kc)), mr), rows_min)
+        hi = max(round_to(min(DTLB_AC_PAGES * 4096 / (4 * kc), max(8 * mr, 192)), mr), lo + 2 * mr)
+        nc = 768 if kc < 192 else 512
+        out += [(lo, nc, kc), (hi, nc, kc)]
+    out.append((round_to(128, mr), 2048, 768))
+    if (mr, nr) == (8, 32):
+        out.append((32, 512, 160))
+    return list(dict.fromkeys(out))
 
 
 def neighbours(c):
-    """One grid step up/down in mc, nc, kc plus diagonal (mc, kc) steps keeping mc*kc ~ const."""
+    """mc +-~25 % (a multiple of mr, at least mr); nc and kc one and two grid steps up and down
+    (two steps let 4 batches reach the high nc/kc plateau); diagonal (mc, kc) steps, one kc grid
+    step up and down, keeping mc*kc ~ const."""
     out = []
     step = max(c["mr"], round(0.25 * c["mc"] / c["mr"]) * c["mr"])
     for mc in (c["mc"] - step, c["mc"] + step):
@@ -222,7 +253,7 @@ def neighbours(c):
     for grid, p in ((NC_GRID, "nc"), (KC_GRID, "kc")):
         g = sorted(set(grid) | {c[p]})
         i = g.index(c[p])
-        for j in (i - 1, i + 1):
+        for j in (i - 2, i - 1, i + 1, i + 2):
             if 0 <= j < len(g):
                 out.append(dict(c, **{p: g[j]}))
     kg = sorted(set(KC_GRID) | {c["kc"]})
@@ -417,7 +448,8 @@ class Search:
             out.append(self.add(dict(self.default, **self.locked)))
         if self.prev_locked:
             inherited = {**self.default,
-                         **{k: v for k, v in self.prev_locked.items() if k in self.default}}
+                         **{k: v for k, v in self.prev_locked.items()
+                            if k in self.default and (k not in SWITCH_VALUES or k in self.switches)}}
             out.append(self.add(inherited))
             if all(p in self.switches for p in PF):
                 out.append(self.add({**inherited, **{p: 0 for p in PF}}))
@@ -592,8 +624,16 @@ def main():
     table = s.run()
     section = s.section(table)
     (Path(a.out) / "tuned-section.h").write_text(section)
+    win = s.cands[table[0]]
     with open(Path(a.out) / "results.md", "a") as f:
         f.write(f"\n## Winner\n\n```c\n{section}```\n")
+        if "bs" not in win:   # nominal working sets (n floats: n / 256 KiB, n / 1024 nominal 4K pages)
+            ar, br = win["mr"] * win["kc"], win["kc"] * win["nr"]
+            ac, bc = win["mc"] * win["kc"], win["kc"] * win["nc"]
+            f.write(f"\nNominal working set: A_r {ar / 256:.1f} KiB, B_r {br / 256:.1f} KiB, "
+                    f"A_r+B_r {(ar + br) / 256:.1f} KiB (L1d {L1 // 1024} KiB, {L1_WAYS}-way); "
+                    f"A_c {ac / 256:.1f} KiB ({math.ceil(ac / 1024)} nominal 4K pages); "
+                    f"B_c {bc / 256:.1f} KiB ({math.ceil(bc / 1024)} nominal 4K pages)\n")
         if s.notes:
             f.write("\n## Notes\n\n" + "".join(f"- {n}\n" for n in s.notes))
     print(section)

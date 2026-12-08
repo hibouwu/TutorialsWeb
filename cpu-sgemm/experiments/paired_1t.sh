@@ -4,13 +4,16 @@
 # in independent processes, two stages (paired_compare in experiments/lib.sh), on the holdout
 # sizes that took no part in any search.
 #   step 05 v4 vs v5 (k unroll)    06 v5 vs v6 (software prefetch)   07 v6 vs v7 (8x8 -> tuned+fence)
-#   step 08 v7 vs v8 (AVX-512)     09 v8 vs v9 (assembly)            ref v9 vs openblas
+#   step 08 v7 vs v8 (AVX-512)     09 v8 vs v9 (assembly)            ref v9 vs openblas (optional ref_avx2: v7 vs openblas_avx2)
 # Internal controls (CONTROLS=1), separate builds and so contours, not significance tests:
 #   06: prefetch ablation of the locked v6 by matrix group: off, A group (pfa+pka), B group
 #       (pfb+pkb), both groups, both + C (groups of switches, not single streams)
 #   07: v7 at its locked shape/blocking with schedule fence=0 vs fence=1 (when nr == 16)
 #   08: v7 and v8 forced to the same shape and blocking (YMM vs ZMM), paired in that one control
 #       build; v7 keeps its schedule fence (fence=1 if it had to move to 6x16), v8 has fence=0
+#   09: v8 forced to v9's 12x32 blocking and prefetch (intrinsics vs assembly), paired with v9
+#       in one control build; both share the same fence (v8's if locked at 12x32, else 1) so
+#       edge tiles match; skipped only when both locked v8 and v9 already match that target
 # Every control binary must report the expected `params` before it is timed (control_params).
 #   scripts/measure.sh ./experiments/paired_1t.sh               # all steps
 #   STEPS=06 scripts/measure.sh ./experiments/paired_1t.sh      # one step (the §1.1 loop)
@@ -26,8 +29,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 source experiments/lib.sh
-declare -A STEP_BASE=([05]=v4 [06]=v5 [07]=v6 [08]=v7 [09]=v8 [ref]=v9)
-declare -A STEP_NEW=([05]=v5 [06]=v6 [07]=v7 [08]=v8 [09]=v9 [ref]=openblas)
+declare -A STEP_BASE=([05]=v4 [06]=v5 [07]=v6 [ref_avx2]=v7 [08]=v7 [09]=v8 [ref]=v9)
+declare -A STEP_NEW=([05]=v5 [06]=v6 [07]=v7 [ref_avx2]=openblas_avx2 [08]=v8 [09]=v9 [ref]=openblas)
 STEPS=${STEPS:-05,06,07,08,09,ref}
 CORE=${CORE:-2}
 CPUS=$CORE
@@ -52,18 +55,22 @@ if (( MAX_SESSIONS < R0 )); then echo "paired_1t: MAX_SESSIONS=$MAX_SESSIONS < R
 IFS=, read -ra steps <<< "$STEPS"
 versions=()
 for st in "${steps[@]}"; do
-    [[ -n ${STEP_BASE[$st]:-} ]] || { echo "paired_1t: unknown step '$st' (05..09, ref)" >&2; exit 2; }
+    [[ -n ${STEP_BASE[$st]:-} ]] || { echo "paired_1t: unknown step '$st' (05..09, ref, ref_avx2)" >&2; exit 2; }
     versions+=("${STEP_BASE[$st]}")
-    [[ ${STEP_NEW[$st]} == openblas ]] || versions+=("${STEP_NEW[$st]}")
+    [[ ${STEP_NEW[$st]} == openblas || ${STEP_NEW[$st]} == openblas_avx2 ]] || versions+=("${STEP_NEW[$st]}")
 done
-impl_of() { if [[ $1 == openblas ]]; then echo openblas; else echo "${IMPL[$1]}"; fi; }
+impl_of() {
+    if [[ $1 == openblas || $1 == openblas_avx2 ]]; then echo "$1"; else echo "${IMPL[$1]}"; fi
+}
 EXP_VARS=(STEPS CORE SIZES CONFIDENCE R0 MAX_SESSIONS BLOCKS BATCH THRESHOLD PLAN_GAIN COMPARISONS DIAG
           DIAG_REPS CONTROLS BENCH_EXTRA QUICK ALLOW_DEFAULTS)
 
 exp_begin paired_1t paired_1t "$@"
 exp_require_locked $(printf '%s\n' "${versions[@]}" | sort -u)
 exp_build
-impls=$(for v in "${versions[@]}" openblas; do impl_of "$v"; done | sort -u | paste -sd, -)
+all_targets=("${versions[@]}")
+for st in "${steps[@]}"; do all_targets+=("${STEP_NEW[$st]}"); done
+impls=$(for v in "${all_targets[@]}"; do impl_of "$v"; done | sort -u | paste -sd, -)
 log "verify $impls"
 taskset -c "$CORE" build/verify --impl "$impls" --threads 1 > "$OUT/verify.log"
 
@@ -173,20 +180,21 @@ fence_control() {  # step 07: v7 at locked params with schedule fence=0 vs fence
 }
 
 same_shape_isa() {  # step 08: v7 and v8 at one common shape and blocking, paired in one build
-    local nr mr mc fence v7_set v8_set v7_flags v8_flags v7_want v8_want dir=build/isa-$$
+    local nr mr mc nc fence v7_set v8_set v7_flags v8_flags v7_want v8_want dir=build/isa-$$
     nr=$(python3 scripts/tuned_flags.py v7 --get nr)
     mr=$(python3 scripts/tuned_flags.py v7 --get mr)
     mc=$(python3 scripts/tuned_flags.py v7 --get mc)
+    nc=$(python3 scripts/tuned_flags.py v7 --get nc)
     fence=$(python3 scripts/tuned_flags.py v7 --get fence)
     if (( nr != 16 )); then  # v8 has no 8-wide tile: use 6x16 with v7's blocking
-        mr=6 nr=16 mc=$(( mc / 6 * 6 > 6 ? mc / 6 * 6 : 6 ))
+        mr=6 nr=16 mc=$(( mc / 6 * 6 > 6 ? mc / 6 * 6 : 6 )) nc=$(( nc / 16 * 16 > 16 ? nc / 16 * 16 : 16 ))
         # At 6x16 (two YMM groups) GCC spills accumulators without the fence: keep v7 spill-free.
         fence=1
     fi
     # v7 keeps its own fence (locked value at nr=16, else 1). v8 at nr=16 has a single ZMM group,
     # where the fence emits no code: fence=0 and fence=1 compile to the same v8 kernel.
-    v7_set="mr=$mr,nr=$nr,mc=$mc,fence=$fence"
-    v8_set="mr=$mr,nr=$nr,mc=$mc,fence=0"
+    v7_set="mr=$mr,nr=$nr,mc=$mc,nc=$nc,fence=$fence"
+    v8_set="mr=$mr,nr=$nr,mc=$mc,nc=$nc,fence=0"
     v7_flags=$(python3 scripts/tuned_flags.py v7 --set "$v7_set")
     v8_flags=$(python3 scripts/tuned_flags.py v7 --as v8 --set "$v8_set")
     v7_want=$(python3 scripts/tuned_flags.py v7 --set "$v7_set" --params)
@@ -199,11 +207,39 @@ same_shape_isa() {  # step 08: v7 and v8 at one common shape and blocking, paire
     taskset -c "$CORE" "$dir/verify" --impl avx2_params_tuned,avx512_params_tuned --threads 1 \
         >> "$OUT/verify.log"
     # Two processes (forward and reverse size order) without the blind plan: a contour.
-    local save_r0=$R0 save_batch=$BATCH save_diag=$DIAG
-    R0=2 BATCH=auto DIAG=0 PLAN=0 BENCH=$dir/bench
+    local R0=2 BATCH=auto DIAG=0 PLAN=0 BENCH="$dir/bench"
     paired_compare step08/same-shape avx2_params_tuned avx512_params_tuned
-    R0=$save_r0 BATCH=$save_batch DIAG=$save_diag
-    unset PLAN BENCH
+    rm -rf "$dir"
+}
+
+same_params_asm() {  # step 09: v8 and v9 at common 12x32 parameters, paired in one build
+    local mr nr fence v8_now v9_now v8_want v9_want v8_flags v9_flags dir=build/asm-$$
+    mr=$(python3 scripts/tuned_flags.py v8 --get mr)
+    nr=$(python3 scripts/tuned_flags.py v8 --get nr)
+    fence=$(python3 scripts/tuned_flags.py v8 --get fence)
+    # 12x32 (two ZMM groups) spills an accumulator inside the FMA loop without the fence, while
+    # 8x32 does not spill with either value: only a fence locked at 12x32 itself carries over.
+    # Pass the same fence to v9 too, because v9's edge C path obeys SGEMM_V9_SCHEDULE_FENCE.
+    (( mr == 12 && nr == 32 )) || fence=1
+    v8_want=$(python3 scripts/tuned_flags.py v9 --as v8 --set "fence=$fence" --params)
+    v9_want=$(python3 scripts/tuned_flags.py v9 --set "fence=$fence" --params)
+    v8_now=$(python3 scripts/tuned_flags.py v8 --params)
+    v9_now=$(python3 scripts/tuned_flags.py v9 --params)
+    if [[ $v8_want == "$v8_now" && $v9_want == "$v9_now" ]]; then
+        log "step09 control: skipped (locked v8 and v9 already share identical parameters: $v9_now)"
+        return 0
+    fi
+    v8_flags=$(python3 scripts/tuned_flags.py v9 --as v8 --set "fence=$fence")
+    v9_flags=$(python3 scripts/tuned_flags.py v9 --set "fence=$fence")
+    log "step09 control: v8 at $v8_want (locked: $v8_now); v9 at $v9_want (locked: $v9_now)"
+    control_build "$dir" "$v8_flags $v9_flags"
+    control_params "$dir" avx512_params_tuned "$v8_want"
+    control_params "$dir" avx512_asm "$v9_want"
+    taskset -c "$CORE" "$dir/verify" --impl avx512_params_tuned,avx512_asm --threads 1 \
+        >> "$OUT/verify.log"
+    # Two processes (forward and reverse size order) without the blind plan: a contour.
+    local R0=2 BATCH=auto DIAG=0 PLAN=0 BENCH="$dir/bench"
+    paired_compare step09/same-params avx512_params_tuned avx512_asm
     rm -rf "$dir"
 }
 
@@ -213,6 +249,7 @@ for st in "${steps[@]}"; do
     if [[ $CONTROLS == 1 && $st == 06 ]]; then prefetch_ablation; fi
     if [[ $CONTROLS == 1 && $st == 07 ]]; then fence_control; fi
     if [[ $CONTROLS == 1 && $st == 08 ]]; then same_shape_isa; fi
+    if [[ $CONTROLS == 1 && $st == 09 ]]; then same_params_asm; fi
 done
 
 python3 - "$OUT" "${steps[@]}" <<'EOF' | tee "$OUT/overview.md"

@@ -56,4 +56,7 @@ int sgemm_openblas_parallel_mode(void);
 /* Return OpenBLAS's build configuration string, or "-" when OpenBLAS is not linked. */
 const char *sgemm_openblas_config(void);
 
+/* Return the AVX2 (Zen coretype) OpenBLAS configuration string once loaded, else "-". */
+const char *sgemm_openblas_avx2_config(void);
+
 #endif
