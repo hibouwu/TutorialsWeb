@@ -4,8 +4,11 @@
 # in independent processes, two stages (paired_compare in experiments/lib.sh), on the holdout
 # sizes that took no part in any search.
 #   step 05 v4 vs v5 (k unroll)    06 v5 vs v6 (software prefetch)   07 v6 vs v7 (8x8 -> tuned+fence)
-#   step 08 v7 vs v8 (AVX-512)     09 v8 vs v9 (assembly)            ref v9 vs openblas (optional ref_avx2: v7 vs openblas_avx2)
+#   ref_avx2 v7 vs openblas_avx2   08 v7 vs v8 (AVX-512)             09 v8 vs v9 (assembly)
+#   ref v9 vs openblas (AVX-512)   ref_zen v9 vs openblas_avx2 (Zen)
 # Internal controls (CONTROLS=1), separate builds and so contours, not significance tests:
+#   05: v4 forced to v5's locked blocking (1x vs 4x k-unroll at identical blocking), paired with v5
+#       in one control build; skipped when locked v4 and v5 already share identical blocking
 #   06: prefetch ablation of the locked v6 by matrix group: off, A group (pfa+pka), B group
 #       (pfb+pkb), both groups, both + C (groups of switches, not single streams)
 #   07: v7 at its locked shape/blocking with schedule fence=0 vs fence=1 (when nr == 16)
@@ -29,9 +32,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 source experiments/lib.sh
-declare -A STEP_BASE=([05]=v4 [06]=v5 [07]=v6 [ref_avx2]=v7 [08]=v7 [09]=v8 [ref]=v9)
-declare -A STEP_NEW=([05]=v5 [06]=v6 [07]=v7 [ref_avx2]=openblas_avx2 [08]=v8 [09]=v9 [ref]=openblas)
-STEPS=${STEPS:-05,06,07,08,09,ref}
+declare -A STEP_BASE=([05]=v4 [06]=v5 [07]=v6 [ref_avx2]=v7 [08]=v7 [09]=v8 [ref]=v9 [ref_zen]=v9)
+declare -A STEP_NEW=([05]=v5 [06]=v6 [07]=v7 [ref_avx2]=openblas_avx2 [08]=v8 [09]=v9 [ref]=openblas [ref_zen]=openblas_avx2)
+STEPS=${STEPS:-05,06,07,ref_avx2,08,09,ref,ref_zen}
 CORE=${CORE:-2}
 CPUS=$CORE
 THREADS=1
@@ -55,7 +58,7 @@ if (( MAX_SESSIONS < R0 )); then echo "paired_1t: MAX_SESSIONS=$MAX_SESSIONS < R
 IFS=, read -ra steps <<< "$STEPS"
 versions=()
 for st in "${steps[@]}"; do
-    [[ -n ${STEP_BASE[$st]:-} ]] || { echo "paired_1t: unknown step '$st' (05..09, ref, ref_avx2)" >&2; exit 2; }
+    [[ -n ${STEP_BASE[$st]:-} ]] || { echo "paired_1t: unknown step '$st' (05..09, ref_avx2, ref, ref_zen)" >&2; exit 2; }
     versions+=("${STEP_BASE[$st]}")
     [[ ${STEP_NEW[$st]} == openblas || ${STEP_NEW[$st]} == openblas_avx2 ]] || versions+=("${STEP_NEW[$st]}")
 done
@@ -106,6 +109,30 @@ EOF
         exit 1
     fi
     echo "control build $dir: $got as expected" >> "$OUT/provenance.txt"
+}
+
+same_blocking_unroll() {  # step 05: v4 and v5 at v5's locked blocking, paired in one build
+    local v4_now v5_now v4_want v5_want v4_flags v5_flags dir=build/unroll-$$
+    v4_now=$(python3 scripts/tuned_flags.py v4 --params)
+    v5_now=$(python3 scripts/tuned_flags.py v5 --params)
+    if [[ $v4_now == "$v5_now" ]]; then
+        log "step05 control: skipped (locked v4 and v5 already share identical blocking: $v5_now)"
+        return 0
+    fi
+    v4_want=$(python3 scripts/tuned_flags.py v5 --as v4 --params)
+    v5_want=$v5_now
+    v4_flags=$(python3 scripts/tuned_flags.py v5 --as v4)
+    v5_flags=$(python3 scripts/tuned_flags.py v5)
+    log "step05 control: v4 at $v4_want (locked: $v4_now); v5 at $v5_want"
+    control_build "$dir" "$v4_flags $v5_flags"
+    control_params "$dir" avx2_gotoblas_pack "$v4_want"
+    control_params "$dir" avx2_unroll "$v5_want"
+    taskset -c "$CORE" "$dir/verify" --impl avx2_gotoblas_pack,avx2_unroll --threads 1 \
+        >> "$OUT/verify.log"
+    # Two processes (forward and reverse size order) without the blind plan: a contour.
+    local R0=2 BATCH=auto DIAG=0 PLAN=0 BENCH="$dir/bench"
+    paired_compare step05/same-blocking avx2_gotoblas_pack avx2_unroll
+    rm -rf "$dir"
 }
 
 prefetch_ablation() {  # step 06: prefetch of the locked v6 by matrix group (contour)
@@ -246,6 +273,7 @@ same_params_asm() {  # step 09: v8 and v9 at common 12x32 parameters, paired in 
 for st in "${steps[@]}"; do
     base=$(impl_of "${STEP_BASE[$st]}") new=$(impl_of "${STEP_NEW[$st]}")
     paired_compare "step$st" "$base" "$new"
+    if [[ $CONTROLS == 1 && $st == 05 ]]; then same_blocking_unroll; fi
     if [[ $CONTROLS == 1 && $st == 06 ]]; then prefetch_ablation; fi
     if [[ $CONTROLS == 1 && $st == 07 ]]; then fence_control; fi
     if [[ $CONTROLS == 1 && $st == 08 ]]; then same_shape_isa; fi

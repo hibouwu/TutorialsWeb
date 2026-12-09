@@ -21,10 +21,10 @@ v8 后有两条路线。v9 保留 v8 的打包和分块，提供单核汇编对�
 | v10 | `omp_ic` | 单个 OpenMP 并行区静态划分行块，每个活跃线程独立打包 B |
 | v11 | `omp_shared_b` | 线程协同打包共享 B，打包和消费结束各有一道隐式栅栏 |
 | v12 | `omp_ic_jr` | 在线程间分配行块内的连续列带，线程私有 A |
-| v13 | `omp_params_tuned` | 独立的多核五参数，默认 8×32 微内核 |
+| v13 | `omp_ccd` | 按 CCD 分层共享 `B_c`，局部双相位原子屏障 + 二维 `(ic, jr)` 调度 |
 | 对照 | `openblas` | 多线程 LP64 OpenBLAS，服从同一线程配置 |
 
-带 `tuned` 的名称沿用路线图。每个版本使用自己的一组参数宏，前缀为 `SGEMM_V<k>_`（如 `SGEMM_V6_MR`、`SGEMM_V13_KC`），v2、v3 的块宽为 `SGEMM_V2_BS`、`SGEMM_V3_BS`。源码中的默认值是建模初值，按 `(MR, NR, MC, NC, KC)` 排列，v4–v6 为 `(8, 8, 64, 256, 256)`，v7 为 `(6, 16, 144, 480, 256)`，v8–v12 为 `(12, 32, 144, 480, 160)`，v13 为 `(8, 32, 96, 512, 384)`。正式参数由 `experiments/search.sh` 搜参后锁定在 `src/sgemm_tuned.h`（[实验方案](docs/EXPERIMENT_PLAN.md) §3），优先于源码默认值；C 编译宏又优先于锁定值，例如 `-DCMAKE_C_FLAGS="-DSGEMM_V13_MC=120 -DSGEMM_V13_MR=12"`。CSV 与 meta 的 `params` 列记录每个内核实际编进去的参数。AVX-512 支持 16 或 32 列。v9 的形状只要有效且不同于 12×32，就改用 C 微内核。
+带 `tuned` 的名称沿用路线图。每个版本使用自己的一组参数宏，前缀为 `SGEMM_V<k>_`（如 `SGEMM_V6_MR`、`SGEMM_V13_KC`），v2、v3 的块宽为 `SGEMM_V2_BS`、`SGEMM_V3_BS`。源码中的默认值是建模初值，按 `(MR, NR, MC, NC, KC)` 排列，v4–v6 为 `(8, 8, 64, 256, 256)`，v7 为 `(6, 16, 144, 480, 256)`，v8–v12 为 `(12, 32, 144, 480, 160)`，v13 为 `(12, 32, 72, 512, 160)`。正式参数由 `experiments/search.sh` 搜参后锁定在 `src/sgemm_tuned.h`（[实验方案](docs/EXPERIMENT_PLAN.md) §3），优先于源码默认值；C 编译宏又优先于锁定值，例如 `-DCMAKE_C_FLAGS="-DSGEMM_V13_MC=120 -DSGEMM_V13_MR=12"`。CSV 与 meta 的 `params` 列记录每个内核实际编进去的参数。AVX-512 支持 16 或 32 列。v9 的形状只要有效且不同于 12×32，就改用 C 微内核。
 
 工作区按需扩容，微面板起点按 64 B 对齐，分配末尾保留 256 B 零填充。每个线程复用自己的 A、B 缓冲，调用线程另有一块可借给整个 OpenMP 团队的共享 B。v6 起的版本有预取参数：微内核预取距离 `SGEMM_V<k>_PREFETCH_A_LINES`、`SGEMM_V<k>_PREFETCH_B_LINES` 的单位为缓存行，范围 0–4，0 关闭该流（v9 的汇编内核读同一对宏）；原矩阵打包分别使用 `SGEMM_V<k>_PACK_A_LINES` 和 `SGEMM_V<k>_PACK_B_ROWS`；`SGEMM_V<k>_PREFETCH_C=1` 在计算前预取 C 的有效行，默认为 0。v7 起的 `SGEMM_V<k>_SCHEDULE_FENCE` 默认取 1，置 0 关闭双向量 C 微内核的编译器调度屏障。
 

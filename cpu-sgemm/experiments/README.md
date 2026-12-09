@@ -30,7 +30,8 @@ sudo ./scripts/restore_env.sh                               # 全部测完后恢
 | `search.sh vK` | 搜参并锁定（§3，`v2`、`v2b`、`v3–v9`；`v2` 与 `v2b` 各搜自己的 `BS`，网格 16–2048）：形状粗筛、分批分块爬山（每批连同锚点一起重测）、预取与开关（同批重测出发点 c0 与全关点）、同一批的 c0 加前列共 3 名复测；只在同批内排名，缺轮的必需候选使搜索中止；最优配置写入 `src/sgemm_tuned.h`，并用它重新编译 `build/`；锁定后的校验失败时回滚头文件并重新编译 `build/` | `SIZES`（128–2048）、`ROUNDS=4`、`D_ROUNDS=8`（正式运行须为正偶数）、`SEED`、`LOCK` |
 | `profile.sh vK` | 剖析锁定后的配置（§4，`v0–v9` 与 `v2b`）：8 组 PMU 事件、4 个尺寸，输出 `summary.md` | `SIZES`（512,1023,1024,2048）；也可 `profile.sh openblas` 或 `profile.sh openblas_avx2` |
 | `curve_1t.sh` | v0–v4（含纯标量 `v0–v2`、自动向量化 `v2b`）与 OpenBLAS（AVX2 / AVX-512）的同进程 Tier 1 曲线（§5.1） | `PROCESSES=2`、`BLOCKS=4`、`MAX_SECONDS=10`、`IMPLS` |
-| `paired_1t.sh` | 相邻技术的 Tier 2 配对比较（§5.2）：步骤 05–09 与 `ref`（v9 vs OpenBLAS），只用留出尺寸；附预取分组消融（06：全关 / A 组 / B 组 / A+B / 全开）、栅栏对照（07）、同形状 YMM/ZMM 对照（08，v7 与 v8 编进同一个对照构建配对，v7 保留栅栏）和同参数 intrinsics/汇编对照（09，v8 与 v9 共用 12×32 分块、预取与统一栅栏编进同一个对照构建配对；双方均已一致时跳过）；每个对照构建由 bench 回读参数核对 | `STEPS`（如 `STEPS=06`）、`R0=12`、`MAX_SESSIONS=40`、`CONFIDENCE`、`BATCH`、`COMPARISONS`（Bonferroni 的比较数）、`CONTROLS=1` |
+| `paired_1t.sh` | 相邻技术的 Tier 2 配对比较（§5.2）：步骤 `05–09`、`ref_avx2`（`v7` vs `openblas_avx2`）、`ref`（`v9` vs `openblas` AVX-512）与 `ref_zen`（`v9` vs `openblas_avx2` Zen），只用留出尺寸；附同分块展开对照（05：`v4` 与 `v5` 共用 `v5` 分块）、预取分组消融（06：全关 / A 组 / B 组 / A+B / 全开）、栅栏对照（07）、同形状 YMM/ZMM 对照（08，`v7` 与 `v8` 编进同一个对照构建配对，`v7` 保留栅栏）和同参数 intrinsics/汇编对照（09，`v8` 与 `v9` 共用 `12×32` 分块、预取与统一栅栏编进同一个对照构建配对）；每个对照构建由 bench 回读参数核对 | `STEPS`（如 `STEPS=06`）、`R0=12`、`MAX_SESSIONS=40`、`CONFIDENCE`、`BATCH`、`COMPARISONS`（Bonferroni 的比较数）、`CONTROLS=1` |
+| `run_wave2.sh` | 单核中篇（`v5–v9`）一键挂机连跑总控：依次执行 `search.sh v5..v9` → `paired_1t.sh` → `profile.sh v5..v9` → `curve_1t.sh`（`v4..v9` + 双 OpenBLAS 参照） | `SKIP_LOCKED=1`（中断后跳过已锁定版本续跑）、`VERSIONS`、`RUN_PAIRED`、`RUN_PROFILE`、`RUN_CURVE` |
 | `lib.sh` | 共用函数：运行前检查、输出目录与来源记录、构建、锁定检查（节头实现名须匹配，取值由 `tuned_flags.py` 复核）、K 表冻结、两阶段配对比较 | — |
 
 各脚本开头的注释列出全部设置。通用的三个：
@@ -71,4 +72,4 @@ v0–v4 的正式比较用 `curve_1t.sh` 一次给出。
 | `exp10_omp_ic.sh` | `avx512_params_tuned`(1T) vs `omp_ic`（1T / 8T `0-7` / 16T `0-15`） | `CCD0_CPUS` / `ALL_CPUS` |
 | `exp11_omp_shared_b.sh` | `omp_ic` vs `omp_shared_b`（8T / 16T 共享打包 B） | `RUN_PERF=1` 采集 `amd_l3` |
 | `exp12_omp_ic_jr.sh` | `omp_shared_b` vs `omp_ic_jr`（加密中小尺寸并发对比） | `SIZES=...` |
-| `exp13_omp_ccd_and_tuned.sh` | `omp_ic_jr` vs `omp_params_tuned` vs MT `openblas`（`8+0` / `4+4` / `8+8`） | `RUN_SEARCH=1` 多核五参数搜参 |
+| `exp13_omp_ccd_and_tuned.sh` | `omp_ic_jr` vs `omp_ccd` vs MT `openblas`（`8+0` / `4+4` / `8+8`） | `RUN_SEARCH=1` 多核五参数搜参 |

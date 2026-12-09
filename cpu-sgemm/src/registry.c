@@ -19,11 +19,17 @@
     X("avx512_asm", avx512_asm_sgemm, sgemm_v9_params)
 
 #ifdef USE_OPENMP
+#ifdef SGEMM_ENABLE_V13_ASM_CTRL
+#define V13_ASM_CTRL(X) X("omp_ccd_asm", omp_ccd_asm_sgemm, sgemm_v13_params)
+#else
+#define V13_ASM_CTRL(X)
+#endif
 #define PARALLEL_KERNELS(X) \
     X("omp_ic", omp_ic_sgemm, sgemm_v10_params) \
     X("omp_shared_b", omp_shared_b_sgemm, sgemm_v11_params) \
     X("omp_ic_jr", omp_ic_jr_sgemm, sgemm_v12_params) \
-    X("omp_params_tuned", omp_params_tuned_sgemm, sgemm_v13_params)
+    X("omp_ccd", omp_ccd_sgemm, sgemm_v13_params) \
+    V13_ASM_CTRL(X)
 #else
 #define PARALLEL_KERNELS(X)
 #endif

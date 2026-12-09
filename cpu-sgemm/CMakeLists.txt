@@ -3,25 +3,37 @@ project(cpu_sgemm LANGUAGES C ASM)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
-add_compile_options(-O3 -march=native -Wall -Wextra)
+add_compile_options(-O3 -march=native -ffp-contract=fast -Wall -Wextra)
 add_compile_definitions(_POSIX_C_SOURCE=200809L)
 
 option(ENABLE_OPENMP "Enable OpenMP multi-threaded kernels (v10-v13)" ON)
 option(USE_OPENBLAS "Benchmark OpenBLAS alongside tutorial kernels" ON)
+option(SGEMM_ENABLE_V13_ASM_CTRL "Register omp_ccd_asm control entry" OFF)
 file(GLOB kernels CONFIGURE_DEPENDS src/v[0-9]*.c)
 if(NOT ENABLE_OPENMP)
     list(FILTER kernels EXCLUDE REGEX "/v1[0-3]_")
 endif()
 file(GLOB scalar_kernels CONFIGURE_DEPENDS src/v[012]_*.c)
 set_source_files_properties(${scalar_kernels} PROPERTIES
-    COMPILE_OPTIONS "-fno-tree-vectorize;-fno-loop-unroll-and-jam;-ffp-contract=fast")
+    COMPILE_OPTIONS "-fno-tree-vectorize;-fno-loop-unroll-and-jam")
 file(GLOB avx2_kernels CONFIGURE_DEPENDS src/v[3-7]_*.c)
 list(APPEND avx2_kernels src/v2b_blocked_autovec.c)
 set_source_files_properties(${avx2_kernels} PROPERTIES
-    COMPILE_OPTIONS "-mno-avx512f;-ffp-contract=fast")
+    COMPILE_OPTIONS "-mno-avx512f")
 
-# The v9 prefetch overrides given in the C flags (search.sh) also configure the
-# preprocessed ASM tile, which reads the same macros and src/sgemm_tuned.h.
+# Optional single-source macro injection for fast candidate sweeps (recompiles only one .c/.S).
+set(SGEMM_TUNE_SRC "" CACHE STRING "Kernel source receiving SGEMM_TUNE_DEFS")
+set(SGEMM_TUNE_DEFS "" CACHE STRING "Per-candidate -D flags for SGEMM_TUNE_SRC")
+if(SGEMM_TUNE_SRC AND SGEMM_TUNE_DEFS)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${SGEMM_TUNE_SRC}")
+        message(FATAL_ERROR "SGEMM_TUNE_SRC does not exist: ${SGEMM_TUNE_SRC}")
+    endif()
+    separate_arguments(sgemm_tune_opts NATIVE_COMMAND "${SGEMM_TUNE_DEFS}")
+    set_property(SOURCE ${SGEMM_TUNE_SRC} APPEND PROPERTY COMPILE_OPTIONS ${sgemm_tune_opts})
+endif()
+
+# The v9 prefetch overrides given in the C flags (search.sh / heatmap_sweep.py) also configure
+# the preprocessed ASM tile, which reads the same macros and src/sgemm_tuned.h.
 function(forward_prefetch_flags flags condition)
     separate_arguments(options NATIVE_COMMAND "${flags}")
     foreach(opt IN LISTS options)
@@ -36,6 +48,9 @@ foreach(config IN ITEMS ${CMAKE_BUILD_TYPE} ${CMAKE_CONFIGURATION_TYPES})
     string(TOUPPER "${config}" upper)
     forward_prefetch_flags("${CMAKE_C_FLAGS_${upper}}" "$<CONFIG:${config}>")
 endforeach()
+if(SGEMM_TUNE_SRC STREQUAL "src/v9_avx512_asm.c" AND SGEMM_TUNE_DEFS)
+    forward_prefetch_flags("${SGEMM_TUNE_DEFS}" "1")
+endif()
 # No compiler dependency file for the ASM source: rebuild it when the locked values change.
 set_property(SOURCE src/v9_avx512_kernel.S APPEND PROPERTY
              OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/sgemm_tuned.h)
@@ -55,6 +70,9 @@ if(ENABLE_OPENMP)
     endforeach()
     target_compile_definitions(sgemm PRIVATE USE_OPENMP)
     target_compile_definitions(bench_common PUBLIC USE_OPENMP)
+    if(SGEMM_ENABLE_V13_ASM_CTRL)
+        target_compile_definitions(sgemm PRIVATE SGEMM_ENABLE_V13_ASM_CTRL=1)
+    endif()
 endif()
 if(USE_OPENBLAS)
     include(CheckCSourceRuns)

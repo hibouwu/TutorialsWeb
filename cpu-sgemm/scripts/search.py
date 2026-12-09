@@ -26,6 +26,7 @@ all-off point or in D.
 import argparse
 import csv
 import math
+import os
 import random
 import re
 import shutil
@@ -45,8 +46,11 @@ NC_GRID = [256, 384, 480, 512, 640, 768, 1024, 1536, 2048]   # multiples of 32: 
 # the grid always has both ends.
 BS_GRID = [16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048]
 GRIDS = {"bs": BS_GRID, "kc": KC_GRID, "nc": NC_GRID}
-AVX2_SHAPES = [(8, 8), (12, 8), (4, 16), (6, 16)]                         # EVOLUTION v7
-AVX512_SHAPES = [(8, 16), (14, 16), (16, 16), (24, 16), (8, 32), (12, 32)]  # EVOLUTION v8
+AVX2_SHAPES = [(8, 8), (12, 8), (13, 8), (4, 16), (5, 16), (6, 16)]       # ppn-blas 6 AVX2 shapes
+AVX512_SHAPES = [
+    (4, 16), (8, 16), (14, 16), (16, 16), (18, 16), (20, 16), (24, 16),
+    (4, 32), (6, 32), (8, 32), (10, 32), (12, 32),
+]                                                                          # ppn-blas 11 + 24x16
 SWITCH_VALUES = {"pfa": range(5), "pfb": range(5), "pka": range(3), "pkb": range(3),
                  "pfc": range(2), "fence": range(2)}
 PF = ("pfa", "pfb", "pka", "pkb", "pfc")
@@ -69,6 +73,10 @@ VERSIONS = {
     "v7": ("avx2_params_tuned", "v7_avx2_params_tuned.c", 8, AVX2_SHAPES, PF + ("fence",)),
     "v8": ("avx512_params_tuned", "v8_avx512_params_tuned.c", 16, AVX512_SHAPES, PF + ("fence",)),
     "v9": ("avx512_asm", "v9_avx512_asm.c", 16, [(12, 32)], PF),
+    "v10": ("omp_ic", "v10_omp_ic.c", 16, AVX512_SHAPES, PF + ("fence",)),
+    "v11": ("omp_shared_b", "v11_omp_shared_b.c", 16, AVX512_SHAPES, PF + ("fence",)),
+    "v12": ("omp_ic_jr", "v12_omp_ic_jr.c", 16, AVX512_SHAPES, PF + ("fence",)),
+    "v13": ("omp_ccd", "v13_omp_ccd.c", 16, AVX512_SHAPES, PF + ("fence",)),
 }
 
 
@@ -565,18 +573,21 @@ class Search:
 
 
 def write_section(v, section):
-    """Replace version v's section in src/sgemm_tuned.h, or insert it in version order."""
+    """Atomically replace version v's section in src/sgemm_tuned.h (keeping .bak), or insert in order."""
     p = Path("src/sgemm_tuned.h")
-    text = p.read_text()
+    text = p.read_text(encoding="utf-8")
+    p.with_name("sgemm_tuned.h.bak").write_text(text, encoding="utf-8")
     pat = re.compile(rf"/\* BEGIN {v}:.*?/\* END {v} \*/\n", re.S)
     if pat.search(text):
-        text = pat.sub(lambda _: section, text)
+        new_text = pat.sub(lambda _: section, text)
     else:
         later = [m.start() for m in re.finditer(r"^/\* BEGIN (v\d+[a-z]?):", text, re.M)
                  if ver_key(m[1]) > ver_key(v)]
         at = later[0] if later else text.rindex("#endif")
-        text = text[:at] + section + "\n" + text[at:]
-    p.write_text(text)
+        new_text = text[:at] + section + "\n" + text[at:]
+    tmp = p.with_name("sgemm_tuned.h.tmp")
+    tmp.write_text(new_text, encoding="utf-8")
+    os.replace(tmp, p)
 
 
 def check_locked(a, impl, expected):
@@ -597,7 +608,8 @@ def check_locked(a, impl, expected):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("version", choices=sorted(VERSIONS, key=ver_key))
+    sc_versions = sorted([v for v in VERSIONS if ver_key(v)[0] < 10], key=ver_key)
+    ap.add_argument("version", choices=sc_versions)
     ap.add_argument("--out", required=True)
     ap.add_argument("--work", required=True, help="scratch directory for candidate builds")
     ap.add_argument("--core", default="2")

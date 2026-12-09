@@ -27,10 +27,17 @@ measurement_preflight() {
     (( charging == 0 )) || bad+=("the battery is charging; wait until it is full")
     # The WiFi driver (rtw89) kept a kernel worker at 35-65 % of one CPU, the one irqbalance gave
     # its interrupt; configurations containing that CPU or its SMT sibling lost time (frequency stability test).
-    if command -v nmcli >/dev/null && [[ $(LC_ALL=C nmcli -t -f WIFI radio 2>/dev/null) == enabled ]]; then
-        bad+=("WiFi is on (run through scripts/measure.sh, which turns it off and back on)")
+    if ! command -v nmcli >/dev/null; then
+        bad+=("nmcli is missing; cannot verify WiFi radio state")
+    else
+        local wifi_state
+        if ! wifi_state=$(LC_ALL=C nmcli -t -f WIFI radio 2>/dev/null); then
+            bad+=("cannot query WiFi radio status via nmcli")
+        elif [[ $wifi_state == enabled ]]; then
+            bad+=("WiFi is on (run through scripts/measure.sh, which turns it off and back on)")
+        fi
     fi
-    for proc in code code-oss antigravity agy claude; do
+    for proc in code code-oss cursor antigravity agy claude codex; do
         if pgrep -x "$proc" >/dev/null; then bad+=("$proc is running (close it first)"); fi
     done
     (( ${#bad[@]} )) || return 0

@@ -16,7 +16,7 @@ declare -gA IMPL=(
     [v0]=naive [v1]=ikj_scalar [v2]=blocked_scalar [v2b]=blocked_autovec
     [v3]=avx2_8x8 [v4]=avx2_gotoblas_pack [v5]=avx2_unroll
     [v6]=avx2_prefetch [v7]=avx2_params_tuned [v8]=avx512_params_tuned [v9]=avx512_asm
-    [v10]=omp_ic [v11]=omp_shared_b [v12]=omp_ic_jr [v13]=omp_params_tuned
+    [v10]=omp_ic [v11]=omp_shared_b [v12]=omp_ic_jr [v13]=omp_ccd
 )
 # bench refuses any placement but one logical CPU per thread on distinct cores.
 export OMP_DYNAMIC=${OMP_DYNAMIC:-false} OMP_PLACES=${OMP_PLACES:-cores} \
@@ -65,9 +65,13 @@ exp_begin() {
     EXP_CMD="$0${*:+ $*}"
     measurement_preflight "$name"
     (( PREFLIGHT_FAILED )) && EXP_INFORMAL=1
-    OUT=results/$HOST/$sub/$(date +%Y%m%d-%H%M%S)
-    [[ ${QUICK:-0} == 1 ]] && OUT+=-QUICK
-    (( PREFLIGHT_FAILED )) && OUT+=-FORCED
+    if [[ -n ${EXP_OUT:-} ]]; then
+        OUT=$EXP_OUT
+    else
+        OUT=results/$HOST/$sub/$(date +%Y%m%d-%H%M%S)
+        [[ ${QUICK:-0} == 1 ]] && OUT+=-QUICK
+        (( PREFLIGHT_FAILED )) && OUT+=-FORCED
+    fi
     mkdir -p "$OUT"
     exec > >(tee -a "$OUT/run.log") 2>&1
     log "$name: output in $OUT"
@@ -110,7 +114,8 @@ exp_provenance() {
 
 exp_build() {
     log "building build/ (Release, no flag overrides)"
-    if ! { cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS= &&
+    if ! { cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS= \
+                 -DSGEMM_TUNE_SRC= -DSGEMM_TUNE_DEFS= -DSGEMM_ENABLE_V13_ASM_CTRL=OFF &&
            cmake --build build -j; } > "$OUT/build.log" 2>&1; then
         tail -30 "$OUT/build.log"
         log "build failed (full log: $OUT/build.log)"
@@ -128,7 +133,7 @@ exp_require_locked() {  # versions with parameters must have a section in src/sg
         # "BEGIN v2: blocked" is not a lock of blocked_scalar, and it would still be compiled in.
         if grep -q "^/\* BEGIN $v: ${IMPL[$v]};" src/sgemm_tuned.h; then
             # Fields, values and shape (scripts/search.py locked_values) for searched versions.
-            if [[ $v =~ ^v([2-9]|2b)$ ]]; then python3 scripts/tuned_flags.py "$v" > /dev/null || exit 1; fi
+            if [[ $v =~ ^v([2-9]|2b|1[0-3])$ ]]; then python3 scripts/tuned_flags.py "$v" > /dev/null || exit 1; fi
         elif grep -q "^/\* BEGIN $v:" src/sgemm_tuned.h; then
             echo "src/sgemm_tuned.h: the $v section is not for ${IMPL[$v]}; remove it or search $v again" >&2
             exit 1
