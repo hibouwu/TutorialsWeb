@@ -29,7 +29,10 @@ def main():
         parser.error("CSV has no benchmark rows")
 
     plt.style.use("default")
-    fig, ax = plt.subplots(layout="constrained")
+    many = len(series) > 10
+    fig_w = 9.2 if many else 6.4
+    fig_h = max(5.6, 3.2 + 0.22 * len(series)) if many else 4.8
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), layout="constrained")
     ticks = set()
     for (name, threads, affinity, params), points in series.items():
         sizes = sorted(points)
@@ -46,7 +49,7 @@ def main():
     ax.xaxis.set_major_formatter(ScalarFormatter())
     ax.set(xlabel="Matrix size N", ylabel="GFLOPS")
     ax.grid(alpha=0.25)
-    ax.legend()
+    ax.legend(fontsize=7 if many else None)
     fig.savefig(args.output, transparent=True)
 
 

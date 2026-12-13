@@ -167,6 +167,22 @@ def verdict(lo, hi, thr):
 
 # ---- input -----------------------------------------------------------------------
 
+def _parse_dim(s):
+    return int(s) if s.isdigit() else s
+
+
+def _group_sort_key(key):
+    n, threads, cfg = key
+    n_key = (0, n, "") if isinstance(n, int) else (1, 0, str(n))
+    return (n_key, threads, cfg)
+
+
+def _plan_sort_key(key):
+    n, threads = key
+    n_key = (0, n, "") if isinstance(n, int) else (1, 0, str(n))
+    return (n_key, threads)
+
+
 def load_meta(paths):
     metas = {}
     for path in paths:
@@ -178,7 +194,21 @@ def load_meta(paths):
     return metas
 
 
-def run_config(meta, n, base, new, blocks):
+def _param_group_sig(p, strict=False):
+    s = str(p)
+    if strict or not s.startswith("jit-"):
+        return s
+    toks = s.split()
+    keep_prefixes = ("l3dom=", "mtsup<=", "ws=")
+    keep_substrings = ("nt>=", "ncnt=", "sk=", "colkc=")
+    fixed = [toks[0]] + [
+        t for t in toks[1:]
+        if t.startswith(keep_prefixes) or any(sub in t for sub in keep_substrings)
+    ]
+    return " ".join(fixed)
+
+
+def run_config(meta, n, base, new, blocks, strict_params=False):
     """Fingerprint of everything that must match before processes are pooled."""
     if meta is None:  # --pilot: what the raw rows themselves show
         rows = [r for b in blocks.values() for sl in b.values() for r in sl]
@@ -187,26 +217,38 @@ def run_config(meta, n, base, new, blocks):
         return f"pilot-without-meta K={k[base]}/{k[new]} pmu={pmu}"
     k = {(e["N"], e["label"]): e["K"] for e in meta["batch"]}
     impl = {c["label"]: c["impl"] for c in meta["candidates"]}
+    params = {c["label"]: c.get("params", "-") for c in meta["candidates"]}
+    for lab in (base, new):
+        if "fallback-scalar" in str(params.get(lab, "")):
+            sys.exit(f"run {meta['run_id']}: candidate {lab!r} degraded to scalar fallback ({params[lab]!r})")
     env = meta.get("env", {})
     freq = meta.get("cpufreq", {})
     policies = sorted({"/".join(str(c.get(key)) for key in
                                 ("scaling_governor", "scaling_max_freq",
                                  "energy_performance_preference"))
                        for c in freq.get("cpus", [])})
+    p_base = _param_group_sig(params.get(base, "-"), strict_params)
+    p_new = _param_group_sig(params.get(new, "-"), strict_params)
+    ob_extra = []
+    if impl.get(base) == "openblas" or impl.get(new) == "openblas":
+        ob_raw = str(meta.get("openblas_config", ""))
+        ob_tok = "Zen" if "Zen" in ob_raw else ("Cooperlake" if "Cooperlake" in ob_raw else ob_raw)
+        ob_extra.append(f"ob_core={ob_tok}")
     return " ".join([
         f"design={meta['design']}", f"threads={meta['threads']}",
         f"K={k.get((n, base))}/{k.get((n, new))}",
         f"impl={impl.get(base)}/{impl.get(new)}",
+        f"params={p_base!r}/{p_new!r}",
         f"pmu={'on' if meta['pmu']['active'] else 'off'}",
         f"wait={env.get('OMP_WAIT_POLICY')}/{env.get('GOMP_SPINCOUNT')}",
         f"cpus={meta['placement_start']['allowed_union']}",
         f"boost={freq.get('boost')}", f"policy={policies}", f"ac={meta.get('ac_online')}",
         f"warmup={meta['warmup']}", f"reps={meta['reps']}",
         f"max_seconds={meta['max_seconds']}", f"cache={meta['cache_mode']}",
-    ])
+    ] + ob_extra + ([f"epilogue={meta['epilogue']}"] if "epilogue" in meta else []))
 
 
-def check_block(design, slots, labels, reps):
+def check_block(design, slots, labels, reps, expected_k=None):
     """Return None if the block is complete, else the reason."""
     want = {"abba": 4, "williams": 18}[design]
     if sorted(slots) != list(range(want)):
@@ -218,11 +260,16 @@ def check_block(design, slots, labels, reps):
         lab = {r["label"] for r in rows}
         if len(lab) != 1:
             return f"slot {idx} mixes labels {sorted(lab)}"
-        seq.append(lab.pop())
+        slot_lab = lab.pop()
+        seq.append(slot_lab)
         reps_seen = sorted(int(r["rep_idx"]) for r in rows)
         if reps_seen != list(range(reps)):
             return f"slot {idx} has {len(reps_seen)} rows, rep_idx not exactly 0..{reps - 1}"
-        ks |= {int(r["K"]) for r in rows}
+        slot_ks = {int(r["K"]) for r in rows}
+        ks |= slot_ks
+        if expected_k is not None and slot_lab in expected_k:
+            if slot_ks != {int(expected_k[slot_lab])}:
+                return f"slot {idx} ({slot_lab}) K={sorted(slot_ks)} != frozen meta K={expected_k[slot_lab]}"
     if len(ks) != 1:
         return f"K varies inside the block {sorted(ks)}"
     if design == "abba":
@@ -268,6 +315,8 @@ def main():
     ap.add_argument("--csv", help="write one result row per configuration group to this file")
     ap.add_argument("--plan-only", action="store_true",
                     help="blind planning: print s_R and processes needed, not the effect (§5.3)")
+    ap.add_argument("--strict-params", action="store_true",
+                    help="split groups if adaptive runtime JIT chooses different tile geometries across processes")
     a = ap.parse_args()
     if a.base == a.new:
         ap.error("--base and --new must be different labels (A/A uses two labels of one impl)")
@@ -294,7 +343,7 @@ def main():
         with open(path, newline="") as f:
             for r in csv.DictReader(f):
                 rid = r["run_id"]
-                runs[rid][int(r["N"])][int(r["block_id"])][int(r["slot_idx"])].append(r)
+                runs[rid][_parse_dim(r["N"])][int(r["block_id"])][int(r["slot_idx"])].append(r)
                 run_labels[rid].add(r["label"])
                 run_design[rid].add(r["design"])
                 run_threads[rid] = int(r["threads"])
@@ -310,7 +359,7 @@ def main():
     if not used:
         sys.exit(f"no run contains both labels {a.base!r} and {a.new!r}")
 
-    groups = defaultdict(lambda: {"runs": {}, "dropped": [], "fr": [], "blocks": 0})
+    groups = defaultdict(lambda: {"runs": {}, "dropped": [], "fr": [], "blocks": 0, "params_seen": defaultdict(int)})
     planned = set()
     for rid in used:
         meta = metas.get(rid)
@@ -320,12 +369,17 @@ def main():
         for n in sizes:
             planned.add((n, run_threads[rid]))
         for n, blocks in runs[rid].items():
-            g = groups[(n, run_threads[rid], run_config(meta, n, a.base, a.new, blocks))]
+            g = groups[(n, run_threads[rid], run_config(meta, n, a.base, a.new, blocks, a.strict_params))]
+            if meta is not None:
+                pmap = {c["label"]: c.get("params", "-") for c in meta["candidates"]}
+                g["params_seen"][f"{pmap.get(a.base, '-')} -> {pmap.get(a.new, '-')}"] += 1
             reps = int(meta["reps"]) if meta else max(len(s) for b in blocks.values() for s in b.values())
+            exp_k = ({e["label"]: e["K"] for e in meta["batch"] if e["N"] == n}
+                     if meta else None)
             deltas = []
             for bid in sorted(blocks):
                 slots = blocks[bid]
-                why = check_block(design, slots, labels, reps)
+                why = check_block(design, slots, labels, reps, exp_k)
                 if why:
                     g["dropped"].append(f"{rid}:N{n}:b{bid}:{why}")
                     continue
@@ -361,12 +415,15 @@ def main():
           f"unit=process  (gain g > 0: new is faster)")
     if a.comparisons > 1:
         print(f"Bonferroni: {a.comparisons} comparisons, each interval at {1 - alpha:.4%}")
-    for (n, threads, cfg) in sorted(groups):
+    for (n, threads, cfg) in sorted(groups, key=_group_sort_key):
         g = groups[(n, threads, cfg)]
         run_means = {rid: statistics.fmean(d) for rid, d in g["runs"].items()}
         r = len(run_means)
         print(f"\nN={n} threads={threads} processes={r} blocks={g['blocks']} dropped={len(g['dropped'])}")
         print(f"  config: {cfg}")
+        if g["params_seen"]:
+            p_desc = "; ".join(f"{k} ({cnt}p)" for k, cnt in sorted(g["params_seen"].items()))
+            print(f"  observed params: {p_desc}")
         for item in g["dropped"]:
             print(f"  dropped {item}")
         per_run = "; ".join(f"{rid}:{math.expm1(v):+.4%}({len(g['runs'][rid])}b)"
@@ -437,7 +494,7 @@ def main():
                    freq_ratio_median=f"{statistics.median(fr):.6f}" if fr else "")
         rows_out.append(row)
 
-    for n, threads in sorted(planned - with_interval):
+    for n, threads in sorted(planned - with_interval, key=_plan_sort_key):
         print(f"N={n} threads={threads}: no configuration group reached 2 processes "
               "with complete blocks", file=sys.stderr)
         status = 2

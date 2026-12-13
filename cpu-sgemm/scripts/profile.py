@@ -12,6 +12,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import re
 import statistics
 import subprocess
@@ -146,36 +147,62 @@ def freq_khz(out, core):
     if meta.exists():
         return json.loads(meta.read_text())["freq_khz"]
     policy = Path(f"/sys/devices/system/cpu/cpu{core}/cpufreq").resolve().name
-    env = out / "env-start.txt"
-    if env.exists():
-        for line in env.read_text().splitlines():
-            f = line.split()
-            if f and f[0] == policy:
-                return int(f[3])        # policy governor min max cur
+    for env in (out / "env-start.txt", out.parent / "env-start.txt"):
+        if env.exists():
+            for line in env.read_text().splitlines():
+                f = line.split()
+                if f and f[0] == policy:
+                    return int(f[3])    # policy governor min max cur
     return int(Path(f"/sys/devices/system/cpu/cpu{core}/cpufreq/scaling_max_freq").read_text())
 
 
 def measure(a, out, sizes, groups):
     (out / "perf").mkdir(parents=True, exist_ok=True)
+    run_env = os.environ.copy()
+    frozen_plan = run_env.get("SGEMM_JIT_PLAN", "")
+    if a.impl == "jit_1t" and not frozen_plan:
+        # Solve the JIT plan once outside perf stat so all (N, group) processes profile the exact
+        # same microkernel shape with zero micro-calibration FLOPs polluting hardware counters.
+        probe_csv = out / "perf" / "jit-plan.csv"
+        probe_csv.unlink(missing_ok=True)
+        probe_cmd = ["taskset", "-c", a.core, a.bench, "--impl", a.impl, "--sizes", "64",
+                     "--threads", "1", "--warmup", "0", "--reps", "1", "--pmu", "off",
+                     "--csv", str(probe_csv)]
+        with open(out / "bench.log", "a") as f:
+            f.write("\n### jit_1t pre-calibration probe\n")
+            f.flush()
+            if subprocess.run(probe_cmd, stdout=f, stderr=f, env=run_env).returncode != 0:
+                sys.exit(f"jit_1t pre-probe failed (see {out}/bench.log)")
+        prow = next(csv.DictReader(open(probe_csv, newline="")))
+        frozen_plan = prow["params"]
+        run_env["SGEMM_JIT_PLAN"] = frozen_plan
+        log(f"jit_1t plan frozen for PMU runs: {frozen_plan}")
+
     (out / "profile-meta.json").write_text(json.dumps(
         {"impl": a.impl, "label": a.label, "core": a.core, "sizes": sizes, "groups": groups,
-         "bench_args": a.bench_args, "freq_khz": freq_khz(out, a.core)}, indent=1))
+         "bench_args": a.bench_args, "freq_khz": freq_khz(out, a.core),
+         **({"frozen_jit_plan": frozen_plan} if frozen_plan else {})}, indent=1))
     cov = csv.writer(open(out / "coverage.csv", "w", newline=""))
     cov.writerow(["N", "group", "timed_s", "elapsed_s"])
     bad = []
+    seen_params = None
     for n in sizes:
         for g in groups:
             tag = f"N{n}-{g}"
             p = out / "perf" / tag
             cmd = ["perf", "stat", "-x,", "-o", f"{p}.txt", "-e", "{" + ",".join(GROUPS[g]) + "}:u",
-                   "--", "taskset", "-c", a.core, "build/bench", "--impl", a.impl, "--sizes", n,
+                   "--", "taskset", "-c", a.core, a.bench, "--impl", a.impl, "--sizes", n,
                    "--threads", "1", "--pmu", "off", *a.bench_args.split(),
                    "--raw", f"{p}-raw.csv", "--csv", f"{p}.csv"]
             t0 = time.monotonic()
+            perf_timeout = int(os.environ.get("PERF_TIMEOUT_S", "240"))
             with open(out / "bench.log", "a") as f:
                 f.write(f"\n### {tag}\n")
                 f.flush()
-                rc = subprocess.run(cmd, stdout=f, stderr=f).returncode
+                try:
+                    rc = subprocess.run(cmd, stdout=f, stderr=f, env=run_env, timeout=perf_timeout).returncode
+                except subprocess.TimeoutExpired:
+                    sys.exit(f"{tag}: perf/bench timed out after {perf_timeout}s (see {out}/bench.log)")
             elapsed = time.monotonic() - t0
             if rc != 0:
                 sys.exit(f"{tag}: perf/bench exit {rc} (see {out}/bench.log)")
@@ -186,6 +213,10 @@ def measure(a, out, sizes, groups):
             timed = timed_seconds(f"{p}-raw.csv")
             cov.writerow([n, g, f"{timed:.6f}", f"{elapsed:.6f}"])
             row = next(csv.DictReader(open(f"{p}.csv", newline="")))
+            if seen_params is None:
+                seen_params = row["params"]
+            elif row["params"] != seen_params:
+                sys.exit(f"{tag}: params changed mid-profile ({row['params']!r} vs {seen_params!r})")
             log(f"{tag}: {float(row['gflops']):.2f} GFLOPS, coverage {timed / elapsed:.1%}")
     if bad:
         sys.exit("counters not scheduled for the whole run (multiplexed or not counted):\n  " +
@@ -207,10 +238,14 @@ def report(a, out, sizes, groups):
     for n in sizes:
         for g in groups:
             counts[(n, g)] = {ev: v for ev, (v, _) in parse_perf(out / "perf" / f"N{n}-{g}.txt").items()}
+            prow = next(csv.DictReader(open(out / "perf" / f"N{n}-{g}.csv", newline="")))
+            if params is None:
+                params = prow["params"]
+            elif prow["params"] != params:
+                sys.exit(f"N{n}-{g}: inconsistent params ({prow['params']!r} vs {params!r})")
         if "G1" in groups:
             p = out / "perf" / f"N{n}-G1"
             row = next(csv.DictReader(open(f"{p}.csv", newline="")))
-            params = row["params"]
             useful = float(row["gflops"]) * 1e9 / (khz * 1e3)      # FLOP per cycle at the locked clock
             raw = list(csv.DictReader(open(f"{p}-raw.csv", newline="")))
             calls = sum(int(r["K"]) for r in raw) + WARMUP_CALLS
@@ -273,6 +308,7 @@ def main():
     ap.add_argument("--core", default="2")
     ap.add_argument("--sizes", default="512,1023,1024,2048")
     ap.add_argument("--groups", default=",".join(GROUPS))
+    ap.add_argument("--bench", default="build/bench", help="path to bench executable")
     ap.add_argument("--bench-args",
                     default=f"--blocks 1 --warmup {WARMUP_CALLS} --batch 1 --reps 100000 --max-seconds 5")
     ap.add_argument("--report-only", action="store_true",

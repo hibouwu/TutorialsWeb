@@ -11,7 +11,7 @@ option(USE_OPENBLAS "Benchmark OpenBLAS alongside tutorial kernels" ON)
 option(SGEMM_ENABLE_V13_ASM_CTRL "Register omp_ccd_asm control entry" OFF)
 file(GLOB kernels CONFIGURE_DEPENDS src/v[0-9]*.c)
 if(NOT ENABLE_OPENMP)
-    list(FILTER kernels EXCLUDE REGEX "/v1[0-3]_")
+    list(FILTER kernels EXCLUDE REGEX "/v1[0-35-8]_")
 endif()
 file(GLOB scalar_kernels CONFIGURE_DEPENDS src/v[012]_*.c)
 set_source_files_properties(${scalar_kernels} PROPERTIES
@@ -20,6 +20,16 @@ file(GLOB avx2_kernels CONFIGURE_DEPENDS src/v[3-7]_*.c)
 list(APPEND avx2_kernels src/v2b_blocked_autovec.c)
 set_source_files_properties(${avx2_kernels} PROPERTIES
     COMPILE_OPTIONS "-mno-avx512f")
+# Keep JIT C host/driver/solver, shared runtime/workspace/reference wrappers, and bench/verify
+# binaries at pure baseline x86-64 SSE2 (-march=x86-64 overrides global -march=native so zero
+# VEX, EVEX, or BMI1/BMI2 instructions exist outside target-attributed helpers or dedicated
+# static v3..v13 kernel translation units before CPUID+XGETBV validation completes).
+file(GLOB jit_host_sources CONFIGURE_DEPENDS src/jit_*.c src/v1[4-8]_*.c)
+list(APPEND jit_host_sources
+    src/workspace.c src/registry.c src/ref_openblas.c
+    bench/common.c bench/bench.c bench/verify.c)
+set_source_files_properties(${jit_host_sources} PROPERTIES
+    COMPILE_OPTIONS "-march=x86-64;-mtune=generic;-mno-avx;-mno-avx2;-mno-fma;-mno-avx512f")
 
 # Optional single-source macro injection for fast candidate sweeps (recompiles only one .c/.S).
 set(SGEMM_TUNE_SRC "" CACHE STRING "Kernel source receiving SGEMM_TUNE_DEFS")
@@ -56,7 +66,14 @@ set_property(SOURCE src/v9_avx512_kernel.S APPEND PROPERTY
              OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/sgemm_tuned.h)
 
 find_package(Threads REQUIRED)
-add_library(sgemm STATIC src/registry.c src/ref_openblas.c src/workspace.c src/v9_avx512_kernel.S ${kernels})
+add_library(sgemm STATIC
+    src/registry.c
+    src/ref_openblas.c
+    src/workspace.c
+    src/jit_x86.c
+    src/jit_solver.c
+    src/v9_avx512_kernel.S
+    ${kernels})
 target_include_directories(sgemm PUBLIC include)
 target_link_libraries(sgemm PRIVATE Threads::Threads)
 add_library(bench_common STATIC bench/common.c)

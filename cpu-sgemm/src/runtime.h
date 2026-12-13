@@ -5,6 +5,7 @@
 #include "sgemm_tuned.h"
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -34,6 +35,8 @@ enum buffer_kind {
     PRIVATE_A,
     PRIVATE_B,
     TEAM_B,
+    TEAM_B_ALT,
+    SPLITK_C,
     BUFFER_COUNT
 };
 
@@ -69,6 +72,146 @@ static inline bool sgemm_validate(int n, const float *a, const float *b, float *
         abort();
     }
     return true;
+}
+
+static inline bool sgemm_ranges_overlap(uintptr_t a_lo, size_t a_bytes,
+                                        uintptr_t b_lo, size_t b_bytes) {
+    if (a_bytes == 0u || b_bytes == 0u) {
+        return false;
+    }
+    uintptr_t a_hi = (a_bytes <= UINTPTR_MAX - a_lo) ? (a_lo + a_bytes) : UINTPTR_MAX;
+    uintptr_t b_hi = (b_bytes <= UINTPTR_MAX - b_lo) ? (b_lo + b_bytes) : UINTPTR_MAX;
+    return (a_lo < b_hi) && (b_lo < a_hi);
+}
+
+/*
+ * Validate extended rectangular entry arguments excluding B (shared by sgemm_validate_ex and
+ * sgemm_compute_prepacked). Returns false when M == 0 or N == 0 (safe no-op), true when
+ * computation should proceed, and aborts on invalid input or A/bias aliasing C.
+ */
+static inline bool sgemm_validate_a_c_ex(int m, int n, int k,
+                                         const float *a, int lda,
+                                         float *c, int ldc,
+                                         const struct sgemm_epilogue *ep) {
+    if (m < 0 || n < 0 || k < 0) {
+        fprintf(stderr, "sgemm_ex: negative dimension M=%d N=%d K=%d\n", m, n, k);
+        abort();
+    }
+    if (ep) {
+        if (ep->bias_mode != SGEMM_BIAS_NONE &&
+            ep->bias_mode != SGEMM_BIAS_PER_COL &&
+            ep->bias_mode != SGEMM_BIAS_PER_ROW) {
+            fprintf(stderr, "sgemm_ex: invalid bias_mode=%d\n", (int)ep->bias_mode);
+            abort();
+        }
+        if (ep->act != SGEMM_ACT_NONE && ep->act != SGEMM_ACT_RELU) {
+            fprintf(stderr, "sgemm_ex: invalid act=%d\n", (int)ep->act);
+            abort();
+        }
+    }
+    if (m == 0 || n == 0) {
+        return false;
+    }
+    if (!c || ldc < n) {
+        fprintf(stderr, "sgemm_ex: invalid C=%p or ldc=%d < N=%d\n", (const void *)c, ldc, n);
+        abort();
+    }
+    if ((size_t)(m - 1) > (SIZE_MAX / sizeof(float) - (size_t)n) / (size_t)ldc) {
+        fprintf(stderr, "sgemm_ex: C stride overflow M=%d ldc=%d\n", m, ldc);
+        abort();
+    }
+    size_t c_bytes = ((size_t)(m - 1) * (size_t)ldc + (size_t)n) * sizeof(float);
+    if (ep && ep->bias_mode != SGEMM_BIAS_NONE && !ep->bias) {
+        fprintf(stderr, "sgemm_ex: null bias vector for bias_mode=%d\n", (int)ep->bias_mode);
+        abort();
+    }
+    if (ep && ep->bias_mode != SGEMM_BIAS_NONE) {
+        size_t bias_len = (ep->bias_mode == SGEMM_BIAS_PER_COL) ? (size_t)n : (size_t)m;
+        if (bias_len > SIZE_MAX / sizeof(float) ||
+            sgemm_ranges_overlap((uintptr_t)ep->bias, bias_len * sizeof(float),
+                                 (uintptr_t)c, c_bytes)) {
+            fprintf(stderr, "sgemm_ex: bias vector overlaps writable C\n");
+            abort();
+        }
+    }
+    if (k > 0) {
+        if (!a || lda < k) {
+            fprintf(stderr, "sgemm_ex: invalid A=%p or lda=%d < K=%d\n", (const void *)a, lda, k);
+            abort();
+        }
+        if ((size_t)(m - 1) > (SIZE_MAX / sizeof(float) - (size_t)k) / (size_t)lda) {
+            fprintf(stderr, "sgemm_ex: A stride overflow\n");
+            abort();
+        }
+        size_t a_bytes = ((size_t)(m - 1) * (size_t)lda + (size_t)k) * sizeof(float);
+        if (sgemm_ranges_overlap((uintptr_t)a, a_bytes, (uintptr_t)c, c_bytes)) {
+            fprintf(stderr, "sgemm_ex: A overlaps writable C\n");
+            abort();
+        }
+    }
+    return true;
+}
+
+static inline bool sgemm_validate_ex(int m, int n, int k,
+                                     const float *a, int lda,
+                                     const float *b, int ldb,
+                                     float *c, int ldc,
+                                     const struct sgemm_epilogue *ep) {
+    if (!sgemm_validate_a_c_ex(m, n, k, a, lda, c, ldc, ep)) {
+        return false;
+    }
+    if (k > 0) {
+        if (!b || ldb < n) {
+            fprintf(stderr, "sgemm_ex: invalid B=%p or ldb=%d < N=%d\n", (const void *)b, ldb, n);
+            abort();
+        }
+        if ((size_t)(k - 1) > (SIZE_MAX / sizeof(float) - (size_t)n) / (size_t)ldb) {
+            fprintf(stderr, "sgemm_ex: B stride overflow\n");
+            abort();
+        }
+        size_t c_bytes = ((size_t)(m - 1) * (size_t)ldc + (size_t)n) * sizeof(float);
+        size_t b_bytes = ((size_t)(k - 1) * (size_t)ldb + (size_t)n) * sizeof(float);
+        if (sgemm_ranges_overlap((uintptr_t)b, b_bytes, (uintptr_t)c, c_bytes)) {
+            fprintf(stderr, "sgemm_ex: B overlaps writable C\n");
+            abort();
+        }
+    }
+    return true;
+}
+
+/* Overflow-safe positive integer ceiling division: ceil(v / blk) for v >= 0, blk > 0. */
+static inline int sgemm_ceil_div_pos(int v, int blk) {
+    return (v <= 0) ? 0 : (1 + (v - 1) / blk);
+}
+
+static inline bool sgemm_epilogue_is_default(const struct sgemm_epilogue *ep) {
+    return !ep || (ep->alpha == 1.0f && ep->beta == 0.0f &&
+                   ep->bias_mode == SGEMM_BIAS_NONE && ep->act == SGEMM_ACT_NONE);
+}
+
+static inline void sgemm_apply_zero_k_epilogue(int m, int n, float *c, int ldc,
+                                               const struct sgemm_epilogue *ep) {
+    float beta = ep ? ep->beta : 0.0f;
+    enum sgemm_bias_mode bmode = ep ? ep->bias_mode : SGEMM_BIAS_NONE;
+    const float *bias = (ep && bmode != SGEMM_BIAS_NONE) ? ep->bias : NULL;
+    bool relu = ep && (ep->act == SGEMM_ACT_RELU);
+
+    for (int i = 0; i < m; ++i) {
+        float *row = c + (size_t)i * (size_t)ldc;
+        float rb = (bmode == SGEMM_BIAS_PER_ROW) ? bias[i] : 0.0f;
+        for (int j = 0; j < n; ++j) {
+            float v = (beta != 0.0f) ? (beta * row[j]) : 0.0f;
+            if (bmode == SGEMM_BIAS_PER_COL) {
+                v += bias[j];
+            } else if (bmode == SGEMM_BIAS_PER_ROW) {
+                v += rb;
+            }
+            if (relu) {
+                v = (v > 0.0f) ? v : 0.0f;
+            }
+            row[j] = v;
+        }
+    }
 }
 
 #endif

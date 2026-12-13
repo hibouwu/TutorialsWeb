@@ -45,6 +45,21 @@ enum pmu_mode {
     PMU_OFF
 };
 
+enum epi_mode {
+    EPI_NONE = 0,
+    EPI_RELU,
+    EPI_BIAS,
+    EPI_BIAS_RELU,
+    EPI_BETA_BIAS_RELU,
+    EPI_BETA1
+};
+
+enum cand_mod {
+    MOD_NONE = 0,
+    MOD_PREPACK,
+    MOD_NONT
+};
+
 enum {
     MAX_K = 1 << 24,
     MAX_SLOTS = 1 << 24,
@@ -58,9 +73,10 @@ struct options {
     const char *csv_path;
     const char *meta_path;
     const char *session;
-    const char *batch;   /* "auto", "K" or "N:K,N:K,..." */
+    const char *batch;   /* "auto", "K" or "shape:K,shape:K,..." */
     enum design design;
     enum pmu_mode pmu_mode;
+    enum epi_mode epi_mode;
     int threads;
     int warmup;
     int reps;
@@ -75,10 +91,23 @@ struct options {
 
 struct candidate {
     size_t impl;
+    enum cand_mod mod;
+    sgemm_ex_fn ex_fn;
+    char *full_name;
     char *label;
     int threads;
     bool workers;       /* runs on the OpenMP worker pool */
     const char *params;
+};
+
+struct call_ctx {
+    sgemm_fn sq_fn;
+    sgemm_ex_fn ex_fn;
+    const struct sgemm_packed_b *packed_b;
+    const struct sgemm_epilogue *ep;
+    struct shape sh;
+    bool use_prepack;
+    bool use_ex;
 };
 
 struct slot {
@@ -349,17 +378,52 @@ static struct slot *build_schedule(enum design design, int cands, int blocks,
 static volatile double checksum_sink;
 
 /* Read C once per size, after all slots, so the result stays observable. */
-static void checksum(struct inputs m) {
+static void checksum(struct rect_inputs m) {
     double sum = 0.0;
-    for (size_t j = 0; j < m.count; ++j) {
+    for (size_t j = 0; j < m.c_count; ++j) {
         sum += m.c[j];
     }
     checksum_sink += sum;
 }
 
-static void run_calls(sgemm_fn fn, int n, struct inputs m, int k) {
-    for (int i = 0; i < k; ++i) {
-        fn(n, m.a, m.b, m.c);
+static struct call_ctx make_call_ctx(const struct options *o, const struct candidate *c,
+                                     struct shape sh, const struct sgemm_epilogue *ep,
+                                     const struct sgemm_packed_b *packed_b) {
+    struct call_ctx ctx = {
+        .sq_fn = sgemm_registry[c->impl].fn,
+        .ex_fn = c->ex_fn,
+        .packed_b = packed_b,
+        .ep = ep,
+        .sh = sh,
+        .use_prepack = (c->mod == MOD_PREPACK),
+        .use_ex = (!sh.is_square || o->epi_mode != EPI_NONE || c->mod == MOD_NONT)
+    };
+    if (ctx.use_prepack && !packed_b) {
+        die("+prepack candidate failed to build pre-packed B handle");
+    }
+    if (!ctx.use_prepack && ctx.use_ex && !ctx.ex_fn) {
+        fprintf(stderr, "implementation '%s' does not support rectangular shapes, "
+                        "--epilogue, or +nont\n", c->full_name);
+        exit(EXIT_FAILURE);
+    }
+    return ctx;
+}
+
+static void run_calls(const struct call_ctx *ctx, struct rect_inputs m, int k) {
+    if (ctx->use_prepack) {
+        for (int i = 0; i < k; ++i) {
+            sgemm_compute_prepacked(ctx->sh.m, ctx->sh.n, ctx->sh.k,
+                                    m.a, ctx->sh.k, ctx->packed_b, m.c, ctx->sh.n, ctx->ep);
+        }
+    } else if (ctx->use_ex) {
+        for (int i = 0; i < k; ++i) {
+            ctx->ex_fn(ctx->sh.m, ctx->sh.n, ctx->sh.k,
+                       m.a, ctx->sh.k, m.b, ctx->sh.n, m.c, ctx->sh.n, ctx->ep);
+        }
+    } else {
+        for (int i = 0; i < k; ++i) {
+            ctx->sq_fn(ctx->sh.n, m.a, m.b, m.c);
+        }
     }
 }
 
@@ -369,7 +433,7 @@ static void run_calls(sgemm_fn fn, int n, struct inputs m, int k) {
  * per-thread probes. Each window contains the next inner one.
  * `tid_acc`, if not NULL, receives each worker's cycles when the batch is valid.
  */
-static void bracket(const struct pmu *p, sgemm_fn fn, int n, struct inputs m, int k,
+static void bracket(const struct pmu *p, const struct call_ctx *ctx, struct rect_inputs m, int k,
                     struct sample *out, double *tid_acc) {
     struct pmu_snap s0 = {0};
     struct pmu_snap s1 = {0};
@@ -384,7 +448,7 @@ static void bracket(const struct pmu *p, sgemm_fn fn, int n, struct inputs m, in
     }
     int64_t c0 = proc_cpu_ns();
     int64_t t0 = mono_ns();
-    run_calls(fn, n, m, k);
+    run_calls(ctx, m, k);
     int64_t t1 = mono_ns();
     int64_t c1 = proc_cpu_ns();
     if (p->on) {
@@ -432,13 +496,13 @@ static void bracket(const struct pmu *p, sgemm_fn fn, int n, struct inputs m, in
 }
 
 /* Warm per-call time: up to 6 calls or 50 ms; the first (cold) call is dropped if more ran. */
-static double call_time(sgemm_fn fn, int n, struct inputs m) {
+static double call_time(const struct call_ctx *ctx, struct rect_inputs m) {
     double fastest = INFINITY;
     double first = 0.0;
     int64_t spent = 0;
     for (int call = 0; call < 6 && spent < 50000000; ++call) {
         int64_t t0 = mono_ns();
-        fn(n, m.a, m.b, m.c);
+        run_calls(ctx, m, 1);
         int64_t t = mono_ns() - t0;
         spent += t;
         if (call == 0) {
@@ -462,13 +526,13 @@ static int k_for(double call_ns, double target_ns) {
  * The per-call estimate can be optimistic: time one warm batch of K (after an untimed
  * one) and, if it is shorter than the target, scale K up once.
  */
-static int confirm_k(sgemm_fn fn, int n, struct inputs m, int k, double target_ns) {
+static int confirm_k(const struct call_ctx *ctx, struct rect_inputs m, int k, double target_ns) {
     if (k <= 1) {
         return k;
     }
-    run_calls(fn, n, m, k);
+    run_calls(ctx, m, k);
     int64_t t0 = mono_ns();
-    run_calls(fn, n, m, k);
+    run_calls(ctx, m, k);
     double batch = (double)(mono_ns() - t0);
     if (batch > 0.0 && batch < target_ns) {
         double scaled = ceil((double)k * target_ns / batch);
@@ -477,8 +541,8 @@ static int confirm_k(sgemm_fn fn, int n, struct inputs m, int k, double target_n
     return k;
 }
 
-/* "auto" -> 0; "K" -> K for every size; "N:K,..." -> K of size n (error if absent). */
-static int frozen_k(const char *spec, int n) {
+/* "auto" -> 0; "K" -> K for every size; "shape:K,..." -> K of shape sh (error if absent). */
+static int frozen_k(const char *spec, struct shape sh) {
     if (!strcmp(spec, "auto")) {
         return 0;
     }
@@ -493,10 +557,14 @@ static int frozen_k(const char *spec, int n) {
     for (char *item = strtok(copy, ","); item; item = strtok(NULL, ",")) {
         char *colon = strchr(item, ':');
         if (!colon) {
-            die("--batch table entries must be N:K");
+            die("--batch table entries must be shape:K");
         }
         *colon = '\0';
-        if (parse_int(item, 1, SGEMM_MAX_N) == n) {
+        bool match = !strcmp(item, sh.text);
+        if (!match && sh.is_square && !strchr(item, 'x') && !strchr(item, 'X')) {
+            match = (parse_int(item, 1, SGEMM_MAX_N) == sh.n);
+        }
+        if (match) {
             if (found) {
                 die("--batch table lists a size twice");
             }
@@ -505,16 +573,17 @@ static int frozen_k(const char *spec, int n) {
     }
     free(copy);
     if (!found) {
-        fprintf(stderr, "--batch table has no entry for N=%d\n", n);
+        fprintf(stderr, "--batch table has no entry for shape=%s\n", sh.text);
         exit(EXIT_FAILURE);
     }
     return found;
 }
 
 /* K per candidate for one size: frozen, common (fastest candidate) or per candidate. */
-static void choose_batches(const struct options *o, const struct candidate *c, int cands,
-                           struct inputs m, int n, int *k) {
-    int frozen = frozen_k(o->batch, n);
+static void choose_batches(const struct options *o, const struct candidate *c,
+                           const struct call_ctx *ctxs, int cands,
+                           struct rect_inputs m, struct shape sh, int *k) {
+    int frozen = frozen_k(o->batch, sh);
     if (frozen) {
         for (int i = 0; i < cands; ++i) {
             k[i] = frozen;
@@ -528,12 +597,12 @@ static void choose_batches(const struct options *o, const struct candidate *c, i
     for (int i = 0; i < cands; ++i) {
         t[i] = -1.0;
         for (int j = 0; j < i; ++j) {
-            if (c[j].impl == c[i].impl) {
-                t[i] = t[j];  /* labels of one implementation share a calibration */
+            if (c[j].impl == c[i].impl && c[j].mod == c[i].mod) {
+                t[i] = t[j];  /* labels of one implementation+mode share a calibration */
             }
         }
         if (t[i] < 0.0) {
-            t[i] = call_time(sgemm_registry[c[i].impl].fn, n, m);
+            t[i] = call_time(&ctxs[i], m);
         }
         if (t[i] < best) {
             best = t[i];
@@ -545,15 +614,13 @@ static void choose_batches(const struct options *o, const struct candidate *c, i
         for (int i = 0; i < cands; ++i) {
             int shared = -1;
             for (int j = 0; j < i; ++j) {
-                shared = c[j].impl == c[i].impl ? j : shared;
+                shared = (c[j].impl == c[i].impl && c[j].mod == c[i].mod) ? j : shared;
             }
             k[i] = shared >= 0 ? k[shared]
-                               : confirm_k(sgemm_registry[c[i].impl].fn, n, m,
-                                           k_for(t[i], target), target);
+                               : confirm_k(&ctxs[i], m, k_for(t[i], target), target);
         }
     } else {
-        int common = confirm_k(sgemm_registry[c[fastest].impl].fn, n, m,
-                               k_for(best, target), target);
+        int common = confirm_k(&ctxs[fastest], m, k_for(best, target), target);
         for (int i = 0; i < cands; ++i) {
             k[i] = common;
         }
@@ -719,14 +786,14 @@ struct summary {
     bool task_clock;
 };
 
-static struct summary summarize(const struct series *s, int n, int k) {
+static struct summary summarize(const struct series *s, struct shape sh, int k) {
     struct summary r = {.samples = s->count, .task_clock = true};
     double *t = allocate((s->count + 1) * sizeof(double));
     double *f1 = allocate((s->count + 1) * sizeof(double));
     double *f2 = allocate((s->count + 1) * sizeof(double));
     double *f3 = allocate((s->count + 1) * sizeof(double));
     double *f4 = allocate((s->count + 1) * sizeof(double));
-    double flops = 2.0 * (double)n * (double)n * (double)n * (double)k;
+    double flops = 2.0 * (double)sh.m * (double)sh.n * (double)sh.k * (double)k;
 
     for (size_t i = 0; i < s->count; ++i) {
         r.task_clock = r.task_clock && s->v[i].task >= 0;
@@ -946,12 +1013,25 @@ static const char *design_name(enum design d) {
     return d == ROUNDS ? "rounds" : (d == ABBA ? "abba" : "williams");
 }
 
+static const char *epi_mode_name(enum epi_mode e) {
+    switch (e) {
+    case EPI_NONE:           return "none";
+    case EPI_RELU:           return "relu";
+    case EPI_BIAS:           return "bias";
+    case EPI_BIAS_RELU:      return "bias_relu";
+    case EPI_BETA_BIAS_RELU: return "beta_bias_relu";
+    case EPI_BETA1:          return "beta1";
+    }
+    return "none";
+}
+
 /* ---------- command line ---------- */
 
 static void usage(void) {
     puts("usage: bench [options]\n"
-         "  --impl LIST          ordered candidates: name or name:label, or 'all' (default)\n"
-         "  --sizes LIST         distinct matrix sizes in run order (default 64,...,2048)\n"
+         "  --impl LIST          ordered candidates: name[+prepack|+nont][:label], or 'all'\n"
+         "  --sizes LIST         distinct sizes N or MxNxK in run order (default 64,...,2048)\n"
+         "  --epilogue MODE      none (default) | relu | bias | bias_relu | beta_bias_relu\n"
          "  --threads T          OpenMP/OpenBLAS threads (default 1)\n"
          "  --design D           rounds (Tier 1) | abba (2 candidates) | williams (3)\n"
          "  --blocks M           rounds, ABBA/BAAB blocks or 6-order cycles (4/8/2)\n"
@@ -1080,6 +1160,22 @@ static struct options parse_options(int argc, char **argv) {
             } else {
                 die("--pmu must be auto, on or off");
             }
+        } else if (!strcmp(key, "--epilogue")) {
+            if (!strcmp(value, "none")) {
+                o.epi_mode = EPI_NONE;
+            } else if (!strcmp(value, "relu")) {
+                o.epi_mode = EPI_RELU;
+            } else if (!strcmp(value, "bias")) {
+                o.epi_mode = EPI_BIAS;
+            } else if (!strcmp(value, "bias_relu")) {
+                o.epi_mode = EPI_BIAS_RELU;
+            } else if (!strcmp(value, "beta_bias_relu")) {
+                o.epi_mode = EPI_BETA_BIAS_RELU;
+            } else if (!strcmp(value, "beta1")) {
+                o.epi_mode = EPI_BETA1;
+            } else {
+                die("--epilogue must be none, relu, bias, bias_relu, beta_bias_relu or beta1");
+            }
         } else if (!strcmp(key, "--max-seconds")) {
             o.limit = parse_duration(value, 1e6);  /* keeps limit * 1e9 within int64 */
         } else if (!strcmp(key, "--min-batch-ms")) {
@@ -1120,38 +1216,69 @@ static struct candidate *parse_candidates(const char *names, int threads, int *c
     int used = 0;
     int blas_mode = sgemm_openblas_parallel_mode();
     for (size_t i = 0; i < capacity; ++i) {
-        char *item = NULL;
+        char *label = NULL;
+        char *full = NULL;
         if (!strcmp(names, "all")) {
             c[used].impl = i;
-            item = strdup(sgemm_registry[i].name);
-            if (!item) {
+            c[used].mod = MOD_NONE;
+            full = strdup(sgemm_registry[i].name);
+            label = strdup(sgemm_registry[i].name);
+            if (!full || !label) {
                 die("out of memory");
             }
         } else {
-            item = strdup(strtok(i ? NULL : copy, ","));
-            if (!item) {
+            char *raw_tok = strtok(i ? NULL : copy, ",");
+            char *work = strdup(raw_tok);
+            if (!work) {
                 die("out of memory");
             }
-            char *colon = strchr(item, ':');
+            char *colon = strchr(work, ':');
             if (colon) {
                 *colon = '\0';
-            }
-            c[used].impl = find_impl(item);
-            if (colon) {
                 if (!colon[1]) {
                     die("empty label after ':'");
                 }
-                memmove(item, colon + 1, strlen(colon + 1) + 1);
+                label = strdup(colon + 1);
             }
+            full = strdup(work);
+            if (!full) {
+                die("out of memory");
+            }
+            if (!label) {
+                label = strdup(full);
+            }
+            if (!label) {
+                die("out of memory");
+            }
+            char *plus = strchr(work, '+');
+            if (plus) {
+                *plus = '\0';
+                if (!strcmp(plus + 1, "prepack")) {
+                    c[used].mod = MOD_PREPACK;
+                } else if (!strcmp(plus + 1, "nont")) {
+                    c[used].mod = MOD_NONT;
+                } else {
+                    die("unknown candidate modifier (expected +prepack or +nont)");
+                }
+                if (strcmp(work, "omp_prepack_nt") != 0) {
+                    die("+prepack and +nont modifiers are only supported on omp_prepack_nt");
+                }
+            } else {
+                c[used].mod = MOD_NONE;
+            }
+            c[used].impl = find_impl(work);
+            free(work);
         }
-        c[used].label = item;
+        c[used].full_name = full;
+        c[used].label = label;
         for (int j = 0; j < used; ++j) {
-            if (!strcmp(c[j].label, item)) {
-                fprintf(stderr, "label '%s' used twice; write name:label\n", item);
+            if (!strcmp(c[j].label, label)) {
+                fprintf(stderr, "label '%s' used twice; write name:label\n", label);
                 exit(EXIT_FAILURE);
             }
         }
         const char *name = sgemm_registry[c[used].impl].name;
+        c[used].ex_fn = (c[used].mod == MOD_NONT) ? sgemm_find_ex(full) : sgemm_find_ex(name);
         bool omp = !strncmp(name, "omp_", 4);
         bool blas = !strcmp(name, "openblas");
         c[used].threads = (omp || blas) ? threads : 1;
@@ -1166,6 +1293,7 @@ static struct candidate *parse_candidates(const char *names, int threads, int *c
 
 static void free_candidates(struct candidate *c, int cands) {
     for (int i = 0; i < cands; ++i) {
+        free(c[i].full_name);
         free(c[i].label);
     }
     free(c);
@@ -1196,14 +1324,15 @@ int main(int argc, char **argv) {
     }
 
     size_t nsizes = 0;
-    int *sizes = parse_sizes(o.dimensions, &nsizes);
+    struct shape *shapes = parse_shapes(o.dimensions, &nsizes);
     for (size_t i = 0; i < nsizes; ++i) {
         for (size_t j = 0; j < i; ++j) {
-            if (sizes[i] == sizes[j]) {
+            if (shapes[i].m == shapes[j].m && shapes[i].n == shapes[j].n &&
+                shapes[i].k == shapes[j].k && shapes[i].is_square == shapes[j].is_square) {
                 die("--sizes lists a size twice; run it again in a separate process");
             }
         }
-        frozen_k(o.batch, sizes[i]);  /* a frozen table must cover every size up front */
+        frozen_k(o.batch, shapes[i]);  /* a frozen table must cover every size up front */
     }
     if (o.design != ROUNDS && !strcmp(o.batch, "auto")) {
         fprintf(stderr, "note: auto K suits Tier 2 pilots; formal sessions should freeze K "
@@ -1247,7 +1376,7 @@ int main(int argc, char **argv) {
         close_pmu(&pmu);
         free_placement(start_place);
         free_candidates(cand, cands);
-        free(sizes);
+        free(shapes);
         return EXIT_FAILURE;
     }
     if (o.coverage) {
@@ -1288,7 +1417,19 @@ int main(int argc, char **argv) {
     }
 
     int *batch_of = allocate(nsizes * (size_t)cands * sizeof(int));
-    struct inputs *layout = allocate(nsizes * sizeof(*layout));  /* page offsets per size */
+    uint64_t *batch_nt_calls = calloc(nsizes * (size_t)cands, sizeof(uint64_t));
+    uint64_t *cand_nt_calls = calloc((size_t)cands, sizeof(uint64_t));
+    if (!batch_nt_calls || !cand_nt_calls) {
+        die("out of memory");
+    }
+    struct rect_inputs *layout = allocate(nsizes * sizeof(*layout));  /* page offsets per shape */
+    struct call_ctx *ctxs = allocate((size_t)cands * sizeof(*ctxs));
+    bool need_bias = (o.epi_mode == EPI_BIAS || o.epi_mode == EPI_BIAS_RELU ||
+                      o.epi_mode == EPI_BETA_BIAS_RELU);
+    bool any_prepack = false;
+    for (int i = 0; i < cands; ++i) {
+        any_prepack = any_prepack || (cand[i].mod == MOD_PREPACK);
+    }
     uint64_t rng = o.seed;
     FILE *raw = o.raw_path ? open_csv(o.raw_path, raw_header) : NULL;
     FILE *csv = o.csv_path ? open_csv(o.csv_path, summary_header) : NULL;
@@ -1314,14 +1455,38 @@ int main(int argc, char **argv) {
            "tail", "GFLOPS", "FLOP/cyc", "Gcyc/cpus", "occup", "f_ratio");
 
     for (size_t si = 0; si < nsizes; ++si) {
-        int n = sizes[si];
-        struct inputs m = make_inputs(n);  /* terminates if the layout contract fails */
+        struct shape sh = shapes[si];
+        struct rect_inputs m = make_rect_inputs(sh, need_bias);
+        if (o.epi_mode == EPI_BETA_BIAS_RELU || o.epi_mode == EPI_BETA1) {
+            for (size_t ci = 0; ci < m.c_count; ++ci) {
+                m.c[ci] = 0.25f;
+            }
+        }
         layout[si] = m;
-        printf("layout N=%d A%%4096=%u B%%4096=%u C%%4096=%u %s\n", n, m.page_offset[0],
+        printf("layout N=%s A%%4096=%u B%%4096=%u C%%4096=%u %s\n", sh.text, m.page_offset[0],
                m.page_offset[1], m.page_offset[2],
                m.layout_checked ? "(checked: +64 B)" : "(below 128 KiB: not checked)");
+
+        struct sgemm_epilogue ep_cfg = {
+            .alpha = (o.epi_mode == EPI_BETA_BIAS_RELU) ? 0.5f : 1.0f,
+            .beta = (o.epi_mode == EPI_BETA_BIAS_RELU) ? 0.5f :
+                    ((o.epi_mode == EPI_BETA1) ? 1.0f : 0.0f),
+            .bias = need_bias ? m.bias : NULL,
+            .bias_mode = need_bias ? SGEMM_BIAS_PER_COL : SGEMM_BIAS_NONE,
+            .act = (o.epi_mode == EPI_RELU || o.epi_mode == EPI_BIAS_RELU ||
+                    o.epi_mode == EPI_BETA_BIAS_RELU) ? SGEMM_ACT_RELU : SGEMM_ACT_NONE
+        };
+        const struct sgemm_epilogue *ep_ptr = (o.epi_mode == EPI_NONE) ? NULL : &ep_cfg;
+
+        struct sgemm_packed_b *packed_b = any_prepack
+            ? sgemm_prepack_b(sh.k, sh.n, m.b, sh.n, o.threads)
+            : NULL;
+        for (int i = 0; i < cands; ++i) {
+            ctxs[i] = make_call_ctx(&o, &cand[i], sh, ep_ptr, packed_b);
+        }
+
         int *k = &batch_of[si * (size_t)cands];
-        choose_batches(&o, cand, cands, m, n, k);
+        choose_batches(&o, cand, ctxs, cands, m, sh, k);
 
         int nslots = 0;
         struct slot *slots = build_schedule(o.design, cands, o.blocks, &rng, &nslots);
@@ -1335,8 +1500,14 @@ int main(int argc, char **argv) {
         for (int s = 0; s < nslots; ++s) {
             const struct slot *sl = &slots[s];
             const struct candidate *c = &cand[sl->cand];
+            const struct call_ctx *ctx = &ctxs[sl->cand];
             int kc = k[sl->cand];
-            sgemm_fn fn = sgemm_registry[c->impl].fn;
+
+            if (o.epi_mode == EPI_BETA_BIAS_RELU || o.epi_mode == EPI_BETA1) {
+                for (size_t ci = 0; ci < m.c_count; ++ci) {
+                    m.c[ci] = 0.25f;
+                }
+            }
 
             /*
              * Warm up in whole batches (W * K calls): small sizes with large K are warmed
@@ -1349,7 +1520,7 @@ int main(int argc, char **argv) {
             int warm_target = o.warmup;
             for (int w = 0; w < warm_target; ++w) {
                 int64_t t0 = mono_ns();
-                run_calls(fn, n, m, kc);
+                run_calls(ctx, m, kc);
                 int64_t batch_ns = mono_ns() - t0;
                 if (w == 0 && limit_ns != INT64_MAX && batch_ns > 0) {
                     int64_t affordable = limit_ns / batch_ns;
@@ -1358,26 +1529,30 @@ int main(int argc, char **argv) {
                 }
             }
 
+            unsigned long long nt_before = sgemm_v18_nt_calls();
             int got = 0;
             while (got < o.reps && (got == 0 || mono_ns() - slot_start < limit_ns)) {
                 struct sample *x = &slot_samples[got];
-                bracket(&pmu, fn, n, m, kc, x, series[sl->cand].tid_acc);
+                bracket(&pmu, ctx, m, kc, x, series[sl->cand].tid_acc);
                 x->block = sl->block;
                 x->slot = sl->index;
                 x->rep = got;
                 x->empty_wall = x->empty_cycles = -1;
                 if (o.empty_window) {
                     struct sample e;
-                    bracket(&pmu, fn, n, m, 0, &e, NULL);
+                    bracket(&pmu, ctx, m, 0, &e, NULL);
                     x->empty_wall = e.wall;
                     x->empty_cycles = e.valid ? e.cycles : -1;
                 }
                 ++got;
             }
+            unsigned long long dnt = sgemm_v18_nt_calls() - nt_before;
+            batch_nt_calls[si * (size_t)cands + (size_t)sl->cand] += (uint64_t)dnt;
+            cand_nt_calls[sl->cand] += (uint64_t)dnt;
             if (got < o.reps && o.design != ROUNDS) {
-                fprintf(stderr, "warning: N=%d %s block %d slot %d stopped at %d/%d batches "
+                fprintf(stderr, "warning: N=%s %s block %d slot %d stopped at %d/%d batches "
                                 "(--max-seconds); paired analysis should use slot medians\n",
-                        n, c->label, sl->block, sl->index, got, o.reps);
+                        sh.text, c->label, sl->block, sl->index, got, o.reps);
             }
 
             for (int r = 0; r < got; ++r) {
@@ -1391,9 +1566,9 @@ int main(int argc, char **argv) {
                 fprintf(raw, ",%s,%d,%d,%s,", design_name(o.design), x->block, x->slot, sl->seq);
                 csv_field(raw, c->label);
                 fputc(',', raw);
-                csv_field(raw, sgemm_registry[c->impl].name);
-                fprintf(raw, ",%d,%d,%d,hot,%d,%" PRId64 ",%" PRId64 ",%" PRId64,
-                        n, c->threads, kc, x->rep, x->start, x->wall, x->proc);
+                csv_field(raw, c->full_name);
+                fprintf(raw, ",%s,%d,%d,hot,%d,%" PRId64 ",%" PRId64 ",%" PRId64,
+                        sh.text, c->threads, kc, x->rep, x->start, x->wall, x->proc);
                 opt_int(raw, x->task);
                 opt_int(raw, x->cycles);
                 opt_int(raw, x->ref);
@@ -1410,8 +1585,11 @@ int main(int argc, char **argv) {
             }
         }
         free(slots);
+        if (packed_b) {
+            sgemm_free_packed_b(packed_b);
+        }
         checksum(m);
-        free_inputs(m);
+        free_rect_inputs(m);
 
         char stamp[32] = "unknown";
         time_t wall = time(NULL);
@@ -1421,18 +1599,18 @@ int main(int argc, char **argv) {
         }
         for (int i = 0; i < cands; ++i) {
             const struct candidate *c = &cand[i];
-            const char *name = sgemm_registry[c->impl].name;
-            struct summary r = summarize(&series[i], n, k[i]);
-            printf("%-22s %-22s %7d %6d %8d %7zu %12.6g %12.6g %12.6g %5s %10.4f %9.4g %9.4g "
+            const char *name = c->full_name;
+            struct summary r = summarize(&series[i], sh, k[i]);
+            printf("%-22s %-22s %7d %6s %8d %7zu %12.6g %12.6g %12.6g %5s %10.4f %9.4g %9.4g "
                    "%8.4g %8.4g\n",
-                   c->label, name, c->threads, n, k[i], r.samples, r.median, r.p95, r.p99,
+                   c->label, name, c->threads, sh.text, k[i], r.samples, r.median, r.p95, r.p99,
                    k[i] == 1 ? "call" : "batch", r.gflops, r.flop_per_cycle,
                    r.cycles_per_cpu_s * 1e-9, r.occupancy, r.freq_ratio);
             /* Compare with this candidate's own threads: a serial candidate next to an
              * OpenMP pool picks up spinning workers (occupancy ~team) and must be flagged. */
             if (r.occupancy > 1.02 * (double)c->threads) {
-                fprintf(stderr, "warning: %s N=%d median occupancy %.3f exceeds its %d "
-                                "thread(s)%s\n", c->label, n, r.occupancy, c->threads,
+                fprintf(stderr, "warning: %s N=%s median occupancy %.3f exceeds its %d "
+                                "thread(s)%s\n", c->label, sh.text, r.occupancy, c->threads,
                         r.task_clock ? "" : " (process CPU clock: tick-granular)");
             }
             if (o.coverage || o.empty_window) {
@@ -1488,7 +1666,7 @@ int main(int argc, char **argv) {
             csv_field(csv, name);
             fputc(',', csv);
             csv_field(csv, c->label);
-            fprintf(csv, ",%d,%d,", n, c->threads);
+            fprintf(csv, ",%s,%d,", sh.text, c->threads);
             csv_field(csv, c->workers ? start_place.allowed_union : affinity);
             fputc(',', csv);
             csv_field(csv, c->params);
@@ -1552,22 +1730,45 @@ int main(int argc, char **argv) {
         } else {
             fputs("null", f);
         }
+        if (o.epi_mode != EPI_NONE) {
+            double e_alpha = (o.epi_mode == EPI_BETA_BIAS_RELU) ? 0.5 : 1.0;
+            double e_beta = (o.epi_mode == EPI_BETA_BIAS_RELU) ? 0.5 :
+                            ((o.epi_mode == EPI_BETA1) ? 1.0 : 0.0);
+            fprintf(f, ",\n  \"epilogue\": ");
+            json_str(f, epi_mode_name(o.epi_mode));
+            fprintf(f, ",\n  \"epilogue_alpha\": %.6g,\n  \"epilogue_beta\": %.6g", e_alpha, e_beta);
+        }
+        fprintf(f, ",\n  \"v18_nt_calls\": %llu", sgemm_v18_nt_calls());
         fprintf(f, ",\n  \"cache_mode\": \"hot\",\n  \"threads\": %d,\n  \"batch_spec\": ",
                 o.threads);
         json_str(f, o.batch);
         fprintf(f, ",\n  \"batch\": [");
         for (size_t i = 0; i < nsizes; ++i) {
             for (int j = 0; j < cands; ++j) {
-                fprintf(f, "%s\n    {\"N\": %d, \"label\": ", i || j ? "," : "", sizes[i]);
+                fprintf(f, "%s\n    {\"N\": ", i || j ? "," : "");
+                if (shapes[i].is_square) {
+                    fprintf(f, "%d", shapes[i].n);
+                } else {
+                    json_str(f, shapes[i].text);
+                }
+                fprintf(f, ", \"label\": ");
                 json_str(f, cand[j].label);
-                fprintf(f, ", \"K\": %d}", batch_of[i * (size_t)cands + (size_t)j]);
+                fprintf(f, ", \"K\": %d, \"v18_nt_calls\": %llu}",
+                        batch_of[i * (size_t)cands + (size_t)j],
+                        (unsigned long long)batch_nt_calls[i * (size_t)cands + (size_t)j]);
             }
         }
         fprintf(f, "],\n  \"layout_contract\": {\"mmap_threshold\": %d, \"page_offset\": %d},"
                    "\n  \"layout\": [", INPUT_MMAP_THRESHOLD, INPUT_PAGE_OFFSET);
         for (size_t i = 0; i < nsizes; ++i) {
-            fprintf(f, "%s\n    {\"N\": %d, \"a_mod4096\": %u, \"b_mod4096\": %u, "
-                       "\"c_mod4096\": %u, \"checked\": %s}", i ? "," : "", sizes[i],
+            fprintf(f, "%s\n    {\"N\": ", i ? "," : "");
+            if (shapes[i].is_square) {
+                fprintf(f, "%d", shapes[i].n);
+            } else {
+                json_str(f, shapes[i].text);
+            }
+            fprintf(f, ", \"a_mod4096\": %u, \"b_mod4096\": %u, "
+                       "\"c_mod4096\": %u, \"checked\": %s}",
                     layout[i].page_offset[0], layout[i].page_offset[1], layout[i].page_offset[2],
                     layout[i].layout_checked ? "true" : "false");
         }
@@ -1576,11 +1777,11 @@ int main(int argc, char **argv) {
             fprintf(f, "%s\n    {\"label\": ", i ? "," : "");
             json_str(f, cand[i].label);
             fprintf(f, ", \"impl\": ");
-            json_str(f, sgemm_registry[cand[i].impl].name);
+            json_str(f, cand[i].full_name);
             fprintf(f, ", \"threads\": %d, \"omp_workers\": %s, \"params\": ",
                     cand[i].threads, cand[i].workers ? "true" : "false");
             json_str(f, cand[i].params);
-            fputc('}', f);
+            fprintf(f, ", \"v18_nt_calls\": %llu}", (unsigned long long)cand_nt_calls[i]);
         }
         fprintf(f, "],\n  \"pmu\": {\"active\": %s, \"status\": ", pmu.on ? "true" : "false");
         json_str(f, pmu_status);
@@ -1647,9 +1848,12 @@ int main(int argc, char **argv) {
     free(series);
     free_candidates(cand, cands);
     free(slot_samples);
+    free(ctxs);
+    free(cand_nt_calls);
+    free(batch_nt_calls);
     free(batch_of);
     free(layout);
-    free(sizes);
+    free(shapes);
     free(affinity);
     free_placement(start_place);
     free_placement(end_place);

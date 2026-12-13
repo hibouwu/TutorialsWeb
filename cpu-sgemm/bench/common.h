@@ -24,6 +24,32 @@ struct inputs {
     bool layout_checked;      /* bytes >= INPUT_MMAP_THRESHOLD: the offsets were checked */
 };
 
+/* Square ("1024") or rectangular ("16x4096x8192") benchmark dimension triple. */
+struct shape {
+    int m;
+    int n;
+    int k;
+    bool is_square;
+    char text[48];
+};
+
+/* Allocated rectangular input/output matrices A(MxK), B(KxN), C(MxN) + optional 1D bias. */
+struct rect_inputs {
+    float *a;
+    float *b;
+    float *c;
+    float *bias;
+    int m;
+    int n;
+    int k;
+    size_t a_count;
+    size_t b_count;
+    size_t c_count;
+    unsigned page_offset[3];  /* A, B, C address mod 4096 */
+    bool page_checked[3];     /* per-matrix bytes >= INPUT_MMAP_THRESHOLD */
+    bool layout_checked;      /* any of A, B, C >= INPUT_MMAP_THRESHOLD */
+};
+
 /* One active worker of the measured thread team, sampled inside a parallel region. */
 struct thread_place {
     int omp_id;
@@ -66,6 +92,16 @@ struct inputs make_inputs(int n);
 /* Fill existing buffers `a` and `b` of length `count` using fixed seed 42. */
 void fill_inputs(float *a, float *b, size_t count);
 
+/* Fill rectangular buffers `a` (a_count), `b` (b_count), and optional `bias` (bias_count). */
+void fill_rect_inputs(float *a, size_t a_count, float *b, size_t b_count,
+                      float *bias, size_t bias_count);
+
+/* Allocate 64-byte aligned rectangular inputs enforcing METHODOLOGY §4.3 per >=128 KiB matrix. */
+struct rect_inputs make_rect_inputs(struct shape sh, bool with_bias);
+
+/* Release matrices allocated by make_rect_inputs(). */
+void free_rect_inputs(struct rect_inputs m);
+
 /*
  * Reject environment variables that contradict `threads` or let a library shrink its team
  * (OMP_NUM_THREADS, OPENBLAS_NUM_THREADS, GOTO_NUM_THREADS, OMP_DYNAMIC other than false,
@@ -103,6 +139,9 @@ int parse_int(const char *s, int minimum, int maximum);
 
 /* Parse a comma-separated list of positive matrix sizes (with N * N <= INT_MAX). */
 int *parse_sizes(const char *s, size_t *count);
+
+/* Parse a comma-separated list of square ("1024") or rectangular ("16x4096x8192") shapes. */
+struct shape *parse_shapes(const char *s, size_t *count);
 
 /* Return a boolean mask over `sgemm_registry` matching "all" or comma-separated names. */
 bool *select_impls(const char *s);

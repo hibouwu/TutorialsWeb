@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -49,6 +50,38 @@ void *allocate(size_t bytes) {
     return p;
 }
 
+static size_t matrix_mmap_len(size_t bytes) {
+    if (bytes > SIZE_MAX - 4096u - (size_t)INPUT_PAGE_OFFSET) {
+        die("out of memory");
+    }
+    return ((bytes + (size_t)INPUT_PAGE_OFFSET + 4095u) / 4096u) * 4096u;
+}
+
+static void *allocate_matrix(size_t bytes) {
+    if (bytes < (size_t)INPUT_MMAP_THRESHOLD) {
+        return allocate(bytes);
+    }
+    size_t map_len = matrix_mmap_len(bytes);
+    void *base = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        die("out of memory");
+    }
+    return (char *)base + INPUT_PAGE_OFFSET;
+}
+
+static void free_matrix(void *p, size_t bytes) {
+    if (!p) {
+        return;
+    }
+    if (bytes < (size_t)INPUT_MMAP_THRESHOLD) {
+        free(p);
+        return;
+    }
+    if (munmap((char *)p - INPUT_PAGE_OFFSET, matrix_mmap_len(bytes)) != 0) {
+        die("munmap failed");
+    }
+}
+
 /* Deterministic 32-bit LCG mapped to float32 in [-1.0, 1.0). */
 static float next_value(uint32_t *state) {
     *state = 1664525u * (*state) + 1013904223u;
@@ -67,9 +100,9 @@ struct inputs make_inputs(int n) {
     size_t count = (size_t)n * (size_t)n;
     size_t bytes = count * sizeof(float);
     struct inputs m = {
-        .a = allocate(bytes),
-        .b = allocate(bytes),
-        .c = allocate(bytes),
+        .a = allocate_matrix(bytes),
+        .b = allocate_matrix(bytes),
+        .c = allocate_matrix(bytes),
         .count = count,
         .layout_checked = bytes >= INPUT_MMAP_THRESHOLD
     };
@@ -93,9 +126,83 @@ struct inputs make_inputs(int n) {
 }
 
 void free_inputs(struct inputs m) {
-    free(m.a);
-    free(m.b);
-    free(m.c);
+    size_t bytes = m.count * sizeof(float);
+    free_matrix(m.a, bytes);
+    free_matrix(m.b, bytes);
+    free_matrix(m.c, bytes);
+}
+
+void fill_rect_inputs(float *a, size_t a_count, float *b, size_t b_count,
+                      float *bias, size_t bias_count) {
+    if (a_count == b_count) {
+        fill_inputs(a, b, a_count);
+    } else {
+        uint32_t state = 42;
+        for (size_t i = 0; i < a_count; ++i) {
+            a[i] = next_value(&state);
+        }
+        for (size_t i = 0; i < b_count; ++i) {
+            b[i] = next_value(&state);
+        }
+    }
+    if (bias) {
+        uint32_t bstate = 1337u;
+        for (size_t i = 0; i < bias_count; ++i) {
+            bias[i] = 0.5f * next_value(&bstate);
+        }
+    }
+}
+
+struct rect_inputs make_rect_inputs(struct shape sh, bool with_bias) {
+    size_t a_count = (size_t)sh.m * (size_t)sh.k;
+    size_t b_count = (size_t)sh.k * (size_t)sh.n;
+    size_t c_count = (size_t)sh.m * (size_t)sh.n;
+    size_t a_bytes = a_count * sizeof(float);
+    size_t b_bytes = b_count * sizeof(float);
+    size_t c_bytes = c_count * sizeof(float);
+    size_t bias_count = (size_t)(sh.m > sh.n ? sh.m : sh.n);
+
+    struct rect_inputs m = {
+        .a = allocate_matrix(a_bytes),
+        .b = allocate_matrix(b_bytes),
+        .c = allocate_matrix(c_bytes),
+        .bias = with_bias ? allocate(bias_count * sizeof(float)) : NULL,
+        .m = sh.m,
+        .n = sh.n,
+        .k = sh.k,
+        .a_count = a_count,
+        .b_count = b_count,
+        .c_count = c_count
+    };
+    const float *p[3] = {m.a, m.b, m.c};
+    const size_t bsz[3] = {a_bytes, b_bytes, c_bytes};
+    bool bad = false;
+    for (int i = 0; i < 3; ++i) {
+        m.page_offset[i] = (unsigned)((uintptr_t)p[i] % 4096u);
+        m.page_checked[i] = bsz[i] >= INPUT_MMAP_THRESHOLD;
+        m.layout_checked = m.layout_checked || m.page_checked[i];
+        if (m.page_checked[i] && m.page_offset[i] != INPUT_PAGE_OFFSET) {
+            bad = true;
+        }
+    }
+    if (bad) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "layout contract violated at shape=%s: A/B/C mod 4096 = "
+                 "%u/%u/%u, expected %d for every matrix of >= %d bytes (METHODOLOGY 4.3)",
+                 sh.text, m.page_offset[0], m.page_offset[1], m.page_offset[2],
+                 INPUT_PAGE_OFFSET, INPUT_MMAP_THRESHOLD);
+        die(msg);
+    }
+    fill_rect_inputs(m.a, a_count, m.b, b_count, m.bias, with_bias ? bias_count : 0);
+    memset(m.c, 0, c_bytes);
+    return m;
+}
+
+void free_rect_inputs(struct rect_inputs m) {
+    free(m.bias);
+    free_matrix(m.c, m.c_count * sizeof(float));
+    free_matrix(m.b, m.b_count * sizeof(float));
+    free_matrix(m.a, m.a_count * sizeof(float));
 }
 
 static int64_t clock_ns(clockid_t id) {
@@ -175,6 +282,85 @@ int *parse_sizes(const char *s, size_t *count) {
     return sizes;
 }
 
+static struct shape parse_one_shape(const char *token) {
+    struct shape sh;
+    memset(&sh, 0, sizeof(sh));
+    const char *x1 = strchr(token, 'x');
+    if (!x1) {
+        x1 = strchr(token, 'X');
+    }
+    if (!x1) {
+        int n = parse_int(token, 1, SGEMM_MAX_N);
+        sh.m = n;
+        sh.n = n;
+        sh.k = n;
+        sh.is_square = true;
+        snprintf(sh.text, sizeof(sh.text), "%d", n);
+        return sh;
+    }
+
+    const char *x2 = strchr(x1 + 1, 'x');
+    if (!x2) {
+        x2 = strchr(x1 + 1, 'X');
+    }
+    if (!x2 || strchr(x2 + 1, 'x') || strchr(x2 + 1, 'X')) {
+        die("rectangular shape must be MxNxK (e.g. 16x4096x8192)");
+    }
+
+    char buf_m[24], buf_n[24], buf_k[24];
+    size_t len_m = (size_t)(x1 - token);
+    size_t len_n = (size_t)(x2 - (x1 + 1));
+    size_t len_k = strlen(x2 + 1);
+    if (!len_m || !len_n || !len_k ||
+        len_m >= sizeof(buf_m) || len_n >= sizeof(buf_n) || len_k >= sizeof(buf_k)) {
+        die("invalid MxNxK shape token");
+    }
+    memcpy(buf_m, token, len_m);
+    buf_m[len_m] = '\0';
+    memcpy(buf_n, x1 + 1, len_n);
+    buf_n[len_n] = '\0';
+    memcpy(buf_k, x2 + 1, len_k);
+    buf_k[len_k] = '\0';
+
+    sh.m = parse_int(buf_m, 1, INT_MAX);
+    sh.n = parse_int(buf_n, 1, INT_MAX);
+    sh.k = parse_int(buf_k, 1, INT_MAX);
+
+    /* Ensure each matrix fits within SIZE_MAX / sizeof(float) and 32-bit CBLAS row stride. */
+    size_t max_elems = (size_t)INT_MAX;
+    if ((size_t)sh.m > max_elems / (size_t)sh.k ||
+        (size_t)sh.k > max_elems / (size_t)sh.n ||
+        (size_t)sh.m > max_elems / (size_t)sh.n) {
+        die("MxNxK matrix element count exceeds INT_MAX");
+    }
+    if (sh.m == sh.n && sh.n == sh.k && sh.n <= SGEMM_MAX_N) {
+        sh.is_square = true;
+        snprintf(sh.text, sizeof(sh.text), "%d", sh.n);
+    } else {
+        sh.is_square = false;
+        snprintf(sh.text, sizeof(sh.text), "%dx%dx%d", sh.m, sh.n, sh.k);
+    }
+    return sh;
+}
+
+struct shape *parse_shapes(const char *s, size_t *count) {
+    size_t capacity = 1;
+    for (const char *p = s; *p; ++p) {
+        capacity += (*p == ',');
+    }
+
+    struct shape *shapes = allocate(capacity * sizeof(*shapes));
+    char *copy = copy_list(s);
+    *count = 0;
+
+    for (char *p = strtok(copy, ","); p; p = strtok(NULL, ",")) {
+        shapes[(*count)++] = parse_one_shape(p);
+    }
+
+    free(copy);
+    return shapes;
+}
+
 void list_impls(void) {
     for (size_t i = 0; i < sgemm_count; ++i) {
         puts(sgemm_registry[i].name);
@@ -206,7 +392,25 @@ bool *select_impls(const char *s) {
 
     char *copy = copy_list(s);
     for (char *p = strtok(copy, ","); p; p = strtok(NULL, ",")) {
-        p[strcspn(p, ":")] = '\0';  /* bench accepts name:label */
+        char *colon = strchr(p, ':');
+        if (colon) {
+            *colon = '\0';
+        }
+        char *plus = strchr(p, '+');
+        if (plus) {
+            *plus = '\0';
+            const char *mod = plus + 1;
+            if (strcmp(mod, "prepack") != 0 && strcmp(mod, "nont") != 0) {
+                fprintf(stderr, "unknown modifier '+%s' on '%s' (expected +prepack or +nont)\n",
+                        mod, p);
+                exit(EXIT_FAILURE);
+            }
+            if (strcmp(p, "omp_prepack_nt") != 0) {
+                fprintf(stderr, "modifier '+%s' is only supported on 'omp_prepack_nt' (got '%s')\n",
+                        mod, p);
+                exit(EXIT_FAILURE);
+            }
+        }
         selected[find_impl(p)] = true;
     }
 

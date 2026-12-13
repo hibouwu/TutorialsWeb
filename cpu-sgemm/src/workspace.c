@@ -1,3 +1,10 @@
+#if defined(SGEMM_WS_HUGEPAGE) && (SGEMM_WS_HUGEPAGE + 0) != 0
+#define SGEMM_USE_WS_HUGEPAGE 1
+#define _DEFAULT_SOURCE
+#include <sys/mman.h>
+#else
+#define SGEMM_USE_WS_HUGEPAGE 0
+#endif
 #include "runtime.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -63,17 +70,33 @@ float *sgemm_workspace(enum buffer_kind kind, size_t floats) {
 
     struct buffer *buf = &ws->buffers[kind];
     if (floats > buf->capacity) {
+#if SGEMM_USE_WS_HUGEPAGE
+        const size_t hp_align = 2u * 1024u * 1024u;
+        if (floats > (SIZE_MAX - PREFETCH_PADDING - hp_align - CACHE_LINE) / sizeof(float)) {
+            abort();
+        }
+        size_t bytes = floats * sizeof(float);
+        size_t rounded = (bytes + CACHE_LINE - 1) & ~(size_t)(CACHE_LINE - 1);
+        size_t total_alloc = ((rounded + PREFETCH_PADDING + hp_align - 1u) / hp_align) * hp_align;
+        float *data = aligned_alloc(hp_align, total_alloc);
+        if (!data) {
+            abort();
+        }
+#ifdef MADV_HUGEPAGE
+        (void)madvise(data, total_alloc, MADV_HUGEPAGE);
+#endif
+#else
         if (floats > (SIZE_MAX - PREFETCH_PADDING - CACHE_LINE) / sizeof(float)) {
             abort();
         }
         size_t bytes = floats * sizeof(float);
         size_t rounded = (bytes + CACHE_LINE - 1) & ~(size_t)(CACHE_LINE - 1);
-
         /* Allocate rounded payload plus 256 B zeroed tail for unguarded microkernel prefetches. */
         float *data = aligned_alloc(CACHE_LINE, rounded + PREFETCH_PADDING);
         if (!data) {
             abort();
         }
+#endif
         memset((char *)data + rounded, 0, PREFETCH_PADDING);
         free(buf->data);
         buf->data = data;

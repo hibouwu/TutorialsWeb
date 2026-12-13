@@ -59,4 +59,64 @@ const char *sgemm_openblas_config(void);
 /* Return the AVX2 (Zen coretype) OpenBLAS configuration string once loaded, else "-". */
 const char *sgemm_openblas_avx2_config(void);
 
+/* ---------- Phase P0: Rectangular, Epilogue-Fused & Pre-packed Extensions ---------- */
+
+enum sgemm_act {
+    SGEMM_ACT_NONE = 0,
+    SGEMM_ACT_RELU = 1
+};
+
+enum sgemm_bias_mode {
+    SGEMM_BIAS_NONE = 0,
+    SGEMM_BIAS_PER_COL = 1, /* C[i, j] += bias[j], length N (standard FC layer bias) */
+    SGEMM_BIAS_PER_ROW = 2  /* C[i, j] += bias[i], length M */
+};
+
+struct sgemm_epilogue {
+    float alpha;                  /* scalar multiplier on A*B (1.0f when epilogue == NULL) */
+    float beta;                   /* scalar multiplier on old C (0.0f skips reading old C) */
+    const float *bias;            /* optional 1D bias vector, NULL when bias_mode == NONE */
+    enum sgemm_bias_mode bias_mode;
+    enum sgemm_act act;
+};
+
+/*
+ * Extended row-major SGEMM (v14-v18 & OpenBLAS references):
+ *   C = Act(alpha * A(MxK, lda) * B(KxN, ldb) + beta * C(MxN, ldc) + bias)
+ *
+ * Contract:
+ *   - When `epilogue == NULL`, defaults to C = A * B (alpha=1, beta=0, no bias, no activation).
+ *   - Writable output `C` must not alias or overlap read-only `A`, `B`, or `epilogue->bias`.
+ *   - M == 0 or N == 0 is a safe no-op. When K == 0 and M, N > 0, computes Act(beta * C + bias).
+ *   - When beta == 0, multi-pass K blocking accumulates unscaled partial products and multiplies
+ *     by `alpha` once on the final pass (avoiding premature intermediate overflow).
+ */
+typedef void (*sgemm_ex_fn)(int M, int N, int K,
+                            const float *A, int lda,
+                            const float *B, int ldb,
+                            float *C, int ldc,
+                            const struct sgemm_epilogue *epilogue);
+
+/* Look up the extended rectangular/epilogue entry point for `name`, or NULL if square-only. */
+sgemm_ex_fn sgemm_find_ex(const char *name);
+
+/*
+ * Opaque pre-packed B matrix handle for inference / repeated-RHS workloads (v18):
+ *   - `sgemm_prepack_b` returns NULL on allocation failure or when built with ENABLE_OPENMP=OFF.
+ *   - Once returned, a non-NULL `packed_B` handle is immutable and thread-safe for concurrent
+ *     read-only `sgemm_compute_prepacked` calls writing disjoint `C` buffers.
+ *   - Writable `C` must not alias `A`, `packed_B`, or `epilogue->bias`.
+ *   - Caller must invoke `sgemm_free_packed_b` only after all concurrent computations complete.
+ */
+struct sgemm_packed_b;
+
+struct sgemm_packed_b *sgemm_prepack_b(int K, int N, const float *B, int ldb, int max_threads);
+void sgemm_compute_prepacked(int M, int N, int K,
+                             const float *A, int lda,
+                             const struct sgemm_packed_b *packed_B,
+                             float *C, int ldc,
+                             const struct sgemm_epilogue *epilogue);
+void sgemm_free_packed_b(struct sgemm_packed_b *packed_B);
+unsigned long long sgemm_v18_nt_calls(void);
+
 #endif

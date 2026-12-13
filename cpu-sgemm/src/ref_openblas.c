@@ -33,6 +33,105 @@ void openblas_sgemm(int N, const float *A, const float *B, float *C) {
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, N, N, N,
                 1.0f, A, N, B, N, 0.0f, C, N);
 }
+
+#define DEFINE_OPENBLAS_ROW_EPI(FN_NAME, ATTR_DECL) \
+ATTR_DECL \
+static void FN_NAME(int N, float *restrict row, const float *restrict bias, \
+                    enum sgemm_bias_mode bmode, float rb, bool relu) { \
+    if (bmode == SGEMM_BIAS_PER_COL && relu) { \
+        for (int j = 0; j < N; ++j) { float v = row[j] + bias[j]; row[j] = (v > 0.0f) ? v : 0.0f; } \
+    } else if (bmode == SGEMM_BIAS_PER_COL) { \
+        for (int j = 0; j < N; ++j) { row[j] += bias[j]; } \
+    } else if (bmode == SGEMM_BIAS_PER_ROW && relu) { \
+        for (int j = 0; j < N; ++j) { float v = row[j] + rb; row[j] = (v > 0.0f) ? v : 0.0f; } \
+    } else if (bmode == SGEMM_BIAS_PER_ROW) { \
+        for (int j = 0; j < N; ++j) { row[j] += rb; } \
+    } else if (relu) { \
+        for (int j = 0; j < N; ++j) { float v = row[j]; row[j] = (v > 0.0f) ? v : 0.0f; } \
+    } \
+}
+
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64))
+DEFINE_OPENBLAS_ROW_EPI(apply_openblas_row_avx512, __attribute__((noinline, target("avx512f"))))
+DEFINE_OPENBLAS_ROW_EPI(apply_openblas_row_avx2, __attribute__((noinline, target("avx2,no-avx512f"))))
+#endif
+DEFINE_OPENBLAS_ROW_EPI(apply_openblas_row_base, )
+
+static int detect_openblas_epi_isa(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+    if (eax < 7u) { return 0; }
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+    if (!((ecx >> 27) & 1u) || !((ecx >> 28) & 1u)) { return 0; }
+    unsigned xcr0_lo = 0, xcr0_hi = 0;
+    __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
+    if ((xcr0_lo & 0x6u) != 0x6u) { return 0; }
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+    if (!((ebx >> 5) & 1u)) { return 0; }
+    int isa = 1;
+    if ((xcr0_lo & 0xE6u) == 0xE6u && ((ebx >> 16) & 1u)) { isa = 2; }
+#ifdef USE_OPENBLAS
+    const char *cfg = openblas_get_config();
+    if (cfg && (strstr(cfg, "Zen") || strstr(cfg, "Haswell"))) {
+        return 1; /* keep two-pass epilogue strictly AVX2 when OpenBLAS uses Zen/Haswell AVX2 */
+    }
+#endif
+    return isa;
+#else
+    return 0;
+#endif
+}
+
+static void apply_openblas_epilogue_mt(int M, int N, float *C, int ldc,
+                                       const struct sgemm_epilogue *ep) {
+    enum sgemm_bias_mode bmode = ep->bias_mode;
+    const float *bias = (bmode != SGEMM_BIAS_NONE) ? ep->bias : NULL;
+    bool relu = (ep->act == SGEMM_ACT_RELU);
+    int isa = detect_openblas_epi_isa();
+#ifdef USE_OPENMP
+    int nt = sgemm_team_size();
+    #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && (size_t)M * (size_t)N >= 16384u)
+#endif
+    for (int i = 0; i < M; ++i) {
+        float *row = C + (size_t)i * (size_t)ldc;
+        float rb = (bmode == SGEMM_BIAS_PER_ROW) ? bias[i] : 0.0f;
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64))
+        if (isa == 2) {
+            apply_openblas_row_avx512(N, row, bias, bmode, rb, relu);
+            continue;
+        } else if (isa == 1) {
+            apply_openblas_row_avx2(N, row, bias, bmode, rb, relu);
+            continue;
+        }
+#else
+        (void)isa;
+#endif
+        apply_openblas_row_base(N, row, bias, bmode, rb, relu);
+    }
+}
+
+void openblas_sgemm_ex(int M, int N, int K,
+                       const float *A, int lda,
+                       const float *B, int ldb,
+                       float *C, int ldc,
+                       const struct sgemm_epilogue *epilogue) {
+    if (!sgemm_validate_ex(M, N, K, A, lda, B, ldb, C, ldc, epilogue)) {
+        return;
+    }
+    if (K == 0 || (epilogue && epilogue->alpha == 0.0f)) {
+        sgemm_apply_zero_k_epilogue(M, N, C, ldc, epilogue);
+        return;
+    }
+    pthread_once(&defaults, default_threads);
+    float alpha = epilogue ? epilogue->alpha : 1.0f;
+    float beta = epilogue ? epilogue->beta : 0.0f;
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                alpha, A, lda, B, ldb, beta, C, ldc);
+    if (epilogue && (epilogue->bias_mode != SGEMM_BIAS_NONE || epilogue->act != SGEMM_ACT_NONE)) {
+        apply_openblas_epilogue_mt(M, N, C, ldc, epilogue);
+    }
+}
 #endif
 
 #if defined(USE_OPENBLAS) && defined(USE_OPENBLAS_AVX2)
@@ -111,6 +210,67 @@ void openblas_avx2_sgemm(int N, const float *A, const float *B, float *C) {
     pthread_once(&avx2_once, init_openblas_avx2);
     avx2_cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, N, N, N,
                      1.0f, A, N, B, N, 0.0f, C, N);
+}
+
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((noinline, target("avx2,no-avx512f")))
+#endif
+static void apply_openblas_epilogue_avx2(int M, int N, float *C, int ldc,
+                                         const struct sgemm_epilogue *ep) {
+    enum sgemm_bias_mode bmode = ep->bias_mode;
+    const float *bias = (bmode != SGEMM_BIAS_NONE) ? ep->bias : NULL;
+    bool relu = (ep->act == SGEMM_ACT_RELU);
+    for (int i = 0; i < M; ++i) {
+        float *row = C + (size_t)i * (size_t)ldc;
+        if (bmode == SGEMM_BIAS_PER_COL && relu) {
+            for (int j = 0; j < N; ++j) {
+                float v = row[j] + bias[j];
+                row[j] = (v > 0.0f) ? v : 0.0f;
+            }
+        } else if (bmode == SGEMM_BIAS_PER_COL) {
+            for (int j = 0; j < N; ++j) {
+                row[j] += bias[j];
+            }
+        } else if (bmode == SGEMM_BIAS_PER_ROW && relu) {
+            float rb = bias[i];
+            for (int j = 0; j < N; ++j) {
+                float v = row[j] + rb;
+                row[j] = (v > 0.0f) ? v : 0.0f;
+            }
+        } else if (bmode == SGEMM_BIAS_PER_ROW) {
+            float rb = bias[i];
+            for (int j = 0; j < N; ++j) {
+                row[j] += rb;
+            }
+        } else if (relu) {
+            for (int j = 0; j < N; ++j) {
+                float v = row[j];
+                row[j] = (v > 0.0f) ? v : 0.0f;
+            }
+        }
+    }
+}
+
+void openblas_avx2_sgemm_ex(int M, int N, int K,
+                            const float *A, int lda,
+                            const float *B, int ldb,
+                            float *C, int ldc,
+                            const struct sgemm_epilogue *epilogue) {
+    if (!sgemm_validate_ex(M, N, K, A, lda, B, ldb, C, ldc, epilogue)) {
+        return;
+    }
+    if (K == 0 || (epilogue && epilogue->alpha == 0.0f)) {
+        sgemm_apply_zero_k_epilogue(M, N, C, ldc, epilogue);
+        return;
+    }
+    pthread_once(&avx2_once, init_openblas_avx2);
+    float alpha = epilogue ? epilogue->alpha : 1.0f;
+    float beta = epilogue ? epilogue->beta : 0.0f;
+    avx2_cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                     alpha, A, lda, B, ldb, beta, C, ldc);
+    if (epilogue && (epilogue->bias_mode != SGEMM_BIAS_NONE || epilogue->act != SGEMM_ACT_NONE)) {
+        apply_openblas_epilogue_avx2(M, N, C, ldc, epilogue);
+    }
 }
 #endif
 
